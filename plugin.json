@@ -1,0 +1,26 @@
+{
+  "slug": "RackAccess",
+  "name": "Rack Access",
+  "version": "2.0.0",
+  "license": "GPL-3.0-or-later",
+  "brand": "Rack Access",
+  "description": "Makes VCV Rack usable with a screen reader and the keyboard.",
+  "author": "Raised Bar",
+  "authorEmail": "tim@raisedbar.net",
+  "authorUrl": "",
+  "pluginUrl": "",
+  "manualUrl": "",
+  "sourceUrl": "",
+  "donateUrl": "",
+  "changelogUrl": "",
+  "modules": [
+    {
+      "slug": "Access",
+      "name": "Access",
+      "description": "Turns on Rack Access's screen reader support and keyboard navigation when no screen reader is running. With a screen reader running, Rack Access turns on by itself.",
+      "tags": [
+        "Utility"
+      ]
+    }
+  ]
+}

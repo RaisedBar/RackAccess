@@ -1,0 +1,66 @@
+# Builds the Rack Access plugin for Windows, Linux and macOS on every push,
+# and keeps each build as a downloadable .vcvplugin file.
+name: Build
+
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  RACK_SDK_VERSION: 2.6.6
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: win-x64
+            os: windows-latest
+          - platform: lin-x64
+            os: ubuntu-22.04
+          - platform: mac-arm64
+            os: macos-latest
+          # Intel Macs: cross-compiled on an Apple Silicon runner
+          - platform: mac-x64
+            os: macos-latest
+            make_args: CROSS_COMPILE=x86_64-apple-darwin CC="clang -arch x86_64" CXX="clang++ -arch x86_64"
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.platform == 'win-x64' && 'msys2 {0}' || 'bash' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSYS2 (Windows)
+        if: matrix.platform == 'win-x64'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: make zip unzip jq wget mingw-w64-x86_64-gcc
+
+      - name: Install tools (Linux)
+        if: matrix.platform == 'lin-x64'
+        run: sudo apt-get update && sudo apt-get install -y zip unzip jq wget
+
+      - name: Install tools (macOS)
+        if: startsWith(matrix.platform, 'mac')
+        run: brew install jq wget
+
+      - name: Get the Rack SDK
+        run: |
+          curl -fsSL -o sdk.zip "https://vcvrack.com/downloads/Rack-SDK-${RACK_SDK_VERSION}-${{ matrix.platform }}.zip"
+          mkdir -p deps/sdk
+          unzip -q sdk.zip -d deps/sdk
+
+      # The Makefile downloads AccessKit itself, as it will on VCV's build servers
+      - name: Build
+        run: make -j4 dist ${{ matrix.make_args }}
+
+      - name: Keep the plugin file
+        uses: actions/upload-artifact@v4
+        with:
+          name: RackAccess-${{ matrix.platform }}
+          path: dist/*.vcvplugin
+          if-no-files-found: error
