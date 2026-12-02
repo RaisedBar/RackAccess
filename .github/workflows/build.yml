@@ -31,13 +31,16 @@ jobs:
       run:
         shell: ${{ matrix.platform == 'win-x64' && 'msys2 {0}' || 'bash' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up MSYS2 (Windows)
         if: matrix.platform == 'win-x64'
         uses: msys2/setup-msys2@v2
         with:
+          # MINGW64, not UCRT64: Rack and the VCV Library build servers use
+          # MINGW64, and a plugin should share Rack's C runtime
           msystem: MINGW64
+          suppress-deprecation-warnings: msystem-mingw64
           install: make zip unzip jq wget mingw-w64-x86_64-gcc
 
       - name: Install tools (Linux)
@@ -55,7 +58,7 @@ jobs:
         run: make -j4 dist
 
       - name: Keep the plugin file
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: RackAccess-${{ matrix.platform }}
           path: dist/*.vcvplugin
@@ -67,7 +70,7 @@ jobs:
     name: mac-arm64 and mac-x64
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install tools
         run: brew install jq wget
@@ -94,14 +97,14 @@ jobs:
           mv dist/*.vcvplugin out/x64/
 
       - name: Keep the Apple silicon plugin file
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: RackAccess-mac-arm64
           path: out/arm64/*.vcvplugin
           if-no-files-found: error
 
       - name: Keep the Intel plugin file
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: RackAccess-mac-x64
           path: out/x64/*.vcvplugin
