@@ -2,7 +2,7 @@
 
 Rack Access is a plugin for VCV Rack 2 that makes Rack usable with a screen reader. It describes every module, knob, switch, input and output to the screen reader, and adds keyboard commands for moving around a patch, changing values, connecting cables, adding and arranging modules, and using Rack's menus and its audio and MIDI settings.
 
-It works on Windows with NVDA or JAWS, on macOS with VoiceOver, and on Linux with Orca. It has been tested most on Windows with JAWS. The macOS and Linux versions are new and still being tested.
+It works on Windows with NVDA or JAWS, on macOS with VoiceOver, and on Linux with Orca or Linda. It has been tested most on Windows with JAWS. The macOS and Linux versions are new and still being tested.
 
 ## What you need
 
@@ -10,7 +10,7 @@ It works on Windows with NVDA or JAWS, on macOS with VoiceOver, and on Linux wit
 - A screen reader:
   - Windows: NVDA or JAWS.
   - macOS: VoiceOver, which is built in.
-  - Linux: Orca, on a desktop such as GNOME. On Linux you also need the zenity program, which Rack itself needs for its file dialogs.
+  - Linux: Orca, on a desktop such as GNOME, or Linda, the Linux version of NVDA. On Linux you also need the zenity program, which Rack itself needs for its file dialogs.
 
 ## Getting the plugin
 
@@ -63,7 +63,7 @@ Keys that are different on macOS:
 1. Make sure zenity is installed. On Ubuntu or Debian: sudo apt install zenity
 2. Close Rack if it is running.
 3. Copy the .vcvplugin file into Rack's plugins folder: ~/.local/share/Rack2/plugins-lin-x64. (If you have set XDG_DATA_HOME, it is under that folder instead of ~/.local/share.)
-4. Turn Orca on. In GNOME, press Super+Alt+S.
+4. Turn Orca on (in GNOME, press Super+Alt+S), or start Linda.
 5. Start Rack. About 15 seconds after it starts, you should hear "Rack Access on". Linux has no earlier way for the plugin to notice that Rack's window is ready. To have it turn on straight away, add the Access module to your template patch, as described below.
 
 Menus and dialogs on Linux appear as separate zenity windows. In a menu, choosing an item that is a submenu opens another list, and Escape goes back a level. The module browser asks for a search first, then shows the matching modules in a list.
