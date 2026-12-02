@@ -1,0 +1,13 @@
+# Rack SDK, and AccessKit downloaded by the build
+deps/
+dep/
+
+# Build outputs
+build/
+dist/
+*.o
+*.d
+*.dll
+*.so
+*.dylib
+*.vcvplugin
