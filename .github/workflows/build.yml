@@ -6,6 +6,12 @@ on:
   push:
   workflow_dispatch:
 
+# GitHub allows an organisation only a few Mac machines at once, so a newer
+# push to the same branch cancels an older run that is still waiting
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   RACK_SDK_VERSION: 2.6.6
 
@@ -20,12 +26,6 @@ jobs:
             os: windows-latest
           - platform: lin-x64
             os: ubuntu-22.04
-          - platform: mac-arm64
-            os: macos-latest
-          # Intel Macs: cross-compiled on an Apple Silicon runner
-          - platform: mac-x64
-            os: macos-latest
-            make_args: CROSS_COMPILE=x86_64-apple-darwin CC="clang -arch x86_64" CXX="clang++ -arch x86_64"
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -44,10 +44,6 @@ jobs:
         if: matrix.platform == 'lin-x64'
         run: sudo apt-get update && sudo apt-get install -y zip unzip jq wget
 
-      - name: Install tools (macOS)
-        if: startsWith(matrix.platform, 'mac')
-        run: brew install jq wget
-
       - name: Get the Rack SDK
         run: |
           curl -fsSL -o sdk.zip "https://vcvrack.com/downloads/Rack-SDK-${RACK_SDK_VERSION}-${{ matrix.platform }}.zip"
@@ -56,11 +52,57 @@ jobs:
 
       # The Makefile downloads AccessKit itself, as it will on VCV's build servers
       - name: Build
-        run: make -j4 dist ${{ matrix.make_args }}
+        run: make -j4 dist
 
       - name: Keep the plugin file
         uses: actions/upload-artifact@v4
         with:
           name: RackAccess-${{ matrix.platform }}
           path: dist/*.vcvplugin
+          if-no-files-found: error
+
+  # Both Mac builds in one job, to need only one Mac machine per push. The
+  # Intel build is cross-compiled on the Apple silicon machine.
+  mac:
+    name: mac-arm64 and mac-x64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: brew install jq wget
+
+      - name: Get the Rack SDKs
+        run: |
+          for arch in arm64 x64; do
+            curl -fsSL -o sdk-$arch.zip "https://vcvrack.com/downloads/Rack-SDK-${RACK_SDK_VERSION}-mac-$arch.zip"
+            mkdir -p deps/sdk-$arch
+            unzip -q sdk-$arch.zip -d deps/sdk-$arch
+          done
+
+      - name: Build for Apple silicon
+        run: |
+          make -j4 dist RACK_DIR=deps/sdk-arm64/Rack-SDK
+          mkdir -p out/arm64
+          mv dist/*.vcvplugin out/arm64/
+
+      - name: Build for Intel
+        run: |
+          make clean RACK_DIR=deps/sdk-x64/Rack-SDK
+          make -j4 dist RACK_DIR=deps/sdk-x64/Rack-SDK CROSS_COMPILE=x86_64-apple-darwin CC="clang -arch x86_64" CXX="clang++ -arch x86_64"
+          mkdir -p out/x64
+          mv dist/*.vcvplugin out/x64/
+
+      - name: Keep the Apple silicon plugin file
+        uses: actions/upload-artifact@v4
+        with:
+          name: RackAccess-mac-arm64
+          path: out/arm64/*.vcvplugin
+          if-no-files-found: error
+
+      - name: Keep the Intel plugin file
+        uses: actions/upload-artifact@v4
+        with:
+          name: RackAccess-mac-x64
+          path: out/x64/*.vcvplugin
           if-no-files-found: error
