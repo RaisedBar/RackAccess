@@ -3,7 +3,7 @@
   "name": "Rack Access",
   "version": "2.0.0",
   "license": "GPL-3.0-or-later",
-  "brand": "Rack Access",
+  "brand": "Raised Bar",
   "description": "Makes VCV Rack usable with a screen reader and the keyboard.",
   "author": "Raised Bar",
   "authorEmail": "tim@raisedbar.net",
