@@ -15,16 +15,28 @@
 //   Space or Enter              press a button, step a switch, or type a knob's value;
 //                               on an input or output, start a cable, or connect
 //                               the cable you started
-//   Escape                      cancel the cable you started
+//   Shift+Enter                 on a port, pick up its most recent cable to move it
+//   Escape                      cancel the cable you started, a MIDI mapping,
+//                               or a cell learning
 //   F2                          type an exact value for a knob or switch
+//   Enter on a cell of MIDI-CC, MIDI-Gate, CV-CC or CV-Gate   learn its CC
+//                               or note, as clicking it does: move a controller,
+//                               play a note, or type one and press Enter
+//   Enter on a slot of MIDI-Map, or of stoermelder's MIDI-CAT or MIDI-CAT XL   learn a mapping:
+//                               press Enter on a control, then move a controller
+//                               (or on MIDI-CAT, press a key or pad); Delete unmaps;
+//                               Control+M on a MIDI-CAT slot has its settings
 //   Delete or Backspace         reset the focused control to its default;
 //                               on an input or output, remove its top cable
 //   Applications or Shift+F10   menu for the focused control or port: go to the
 //                               other end of a cable, delete cables, and more,
 //                               with a submenu holding Rack's own module menu
+//   Control+M                   the same menu (the Control key itself on a Mac)
 //   Ctrl+Enter                  the focused module's menu on its own, including
 //                               audio and MIDI device settings
+//                               (on a Mac, Command+Enter or Control+Enter)
 //   F10                         Rack's menu bar: File, Edit, View, Engine, Library, Help
+//                               (on a Mac, also in the Mac's menu bar, for VO+M)
 //   Ctrl+B, or Enter with nothing focused   module browser: add a module
 //   Ctrl+D / Ctrl+Shift+D       duplicate the focused module, without / with cables
 //   Ctrl+I / Ctrl+R / Ctrl+U    initialize / randomize / disconnect it
@@ -34,6 +46,19 @@
 //   Ctrl+Left / Ctrl+Right      move it one place left / right in its row
 //   Ctrl+Up / Ctrl+Down         move it to the row above / below
 //   Ctrl+F1                     open its user manual in the web browser
+//   Ctrl+F4                     zoom Rack's view to it
+//   Ctrl+Space                  select it, or deselect it (the Control key itself on a Mac)
+//   Ctrl+Shift+Space            say what is selected (the Control key itself on a Mac)
+//   Ctrl+A / Ctrl+Shift+A       select all modules / deselect all
+//   Ctrl+C / Ctrl+V             copy the focused module or the selection / paste
+//   Ctrl+Z / Ctrl+Shift+Z       undo / redo, saying what was undone or redone
+//   Ctrl+Shift+C                speak cable colours, or stop
+//   Ctrl+Shift+M                speak controls' MIDI mappings, or stop
+//   F3 / Ctrl+Shift+F3          show or hide the CPU meters / say the CPU use
+//
+// While modules are selected, Ctrl+D, Ctrl+Shift+D, Ctrl+I, Ctrl+R, Ctrl+U,
+// Ctrl+E and Ctrl+Delete act on all of them. Ctrl is Rack's command key:
+// Command on a Mac, except where noted.
 //
 // While a cable is started, Tab and Ctrl+Tab only visit ports it can connect to.
 //
@@ -61,6 +86,7 @@
 #include <rack.hpp>
 #include <tag.hpp>
 #include <patch.hpp>
+#include <library.hpp>
 
 #include "platform.hpp"
 
@@ -82,9 +108,11 @@ namespace rackaccess {
 const accesskit_node_id ROOT_ID = 1;
 const accesskit_node_id ANNOUNCE_ID = 2;
 
-enum ItemKind { KIND_MODULE, KIND_PARAM, KIND_INPUT, KIND_OUTPUT, KIND_TEXT };
+// KIND_TEXT_RUN is not an item: it only names the lines of a text box's text
+enum ItemKind { KIND_MODULE, KIND_PARAM, KIND_INPUT, KIND_OUTPUT, KIND_TEXT, KIND_TEXT_RUN, KIND_CELL, KIND_MAP_SLOT };
 
-// Something the keyboard can focus: a knob, switch, button, input or output.
+// Something the keyboard can focus: a knob, switch, button, input, output,
+// text box, or a cell of a MIDI module (see gridCells).
 struct Item {
 	ItemKind kind;
 	int64_t moduleId;
@@ -96,19 +124,41 @@ struct NodeDesc {
 	accesskit_node_id id = 0;
 	accesskit_role role = ACCESSKIT_ROLE_UNKNOWN;
 	std::string label, value, description;
+	// Spoken before the value, but not part of it: the module's name, where
+	// focus has just come from another module (see noteFocusModule)
+	std::string valuePrefix;
+	// Spoken after the value, but not part of it: a control's mapping, such
+	// as "mapped to CC 1", where focus has just arrived (see mappingOn)
+	std::string valueSuffix;
+	// Send the value after the name, as part of it, for screen readers that
+	// read a value before the name (VoiceOver), where the name must come first
+	bool valueInLabel = false;
 	bool hasRange = false;
 	double num = 0, min = 0, max = 0, step = 0;
+	// A toggle button (a latching button): 0 not pressed, 1 pressed, -1 not
+	// a toggle. Its state is spoken from stateText when it changes, as it
+	// has no value.
+	int toggled = -1;
+	std::string stateText;
 	bool hasBounds = false;
 	double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
 	std::vector<accesskit_node_id> children;
 	std::vector<accesskit_action> actions;
+	// A text run: the length in bytes of each character of value
+	std::vector<uint8_t> charLengths;
+	// A text box with text runs: the caret, at the start of this run
+	accesskit_node_id caretRun = 0;
 
 	bool same(const NodeDesc& o) const {
-		return id == o.id && role == o.role && label == o.label && value == o.value
+		return id == o.id && role == o.role && label == o.label && value == o.value && valuePrefix == o.valuePrefix
+			&& valueSuffix == o.valueSuffix
+			&& valueInLabel == o.valueInLabel
 			&& description == o.description && hasRange == o.hasRange && num == o.num
 			&& min == o.min && max == o.max && step == o.step && hasBounds == o.hasBounds
+			&& toggled == o.toggled && stateText == o.stateText
 			&& x0 == o.x0 && y0 == o.y0 && x1 == o.x1 && y1 == o.y1
-			&& children == o.children && actions == o.actions;
+			&& children == o.children && actions == o.actions
+			&& charLengths == o.charLengths && caretRun == o.caretRun;
 	}
 };
 
@@ -148,6 +198,14 @@ struct State {
 	// themselves): Space, Enter, reset, undo, the mouse, MIDI mapping.
 	accesskit_node_id lastFocusId = 0;
 	std::string lastFocusValue;
+	// A control whose name starts with its module's name, because focus
+	// came to it from another module and the screen reader doesn't read
+	// group names (VoiceOver)
+	accesskit_node_id moduleNameOn = 0;
+	// The control that focus has just moved to, which says its mapping after
+	// its value until the value changes. Screen readers on Windows don't
+	// read a description on focus, so the value carries it.
+	accesskit_node_id mappingOn = 0;
 	bool quietValueChange = false;
 	// No value announcements until this time: a new or duplicated module's
 	// settings arrive a moment after it is made, which would otherwise be
@@ -166,6 +224,23 @@ struct State {
 	int64_t midiMapModule = -1;
 	int midiMapSlot = -1;
 	std::string midiMapWhat;  // the control, such as "VCO Frequency"
+	// Whether that slot was empty before, so Escape empties it again
+	bool midiMapWasEmpty = true;
+	// A MIDI-Map slot learning after Enter on it, waiting for Enter on a
+	// control: the MIDI-Map module's id, the slot's number, and whether the
+	// slot was empty before
+	int64_t mapSlotModule = -1;
+	int mapSlotIndex = -1;
+	bool mapSlotWasEmpty = true;
+	// A MIDI-CAT waiting for a module to map whole (Map module (select), or
+	// the MEM expander's Apply mapping): its id, once we have said so
+	int64_t catLearnModule = -1;
+	// A µMAP whose Map button is learning, waiting for Enter on a control
+	int64_t microModule = -1;
+	// A cell of MIDI-CC, MIDI-Gate, CV-CC or CV-Gate learning after Enter:
+	// the module's id and the cell's number
+	int64_t learnModule = -1;
+	int learnCell = -1;
 	// What the started cable is: a new cable (Enter), an existing cable
 	// picked up at this port to move it (Shift+Enter), or a copy of one
 	// (port menu). For moves and copies, the cable's id.
@@ -185,6 +260,18 @@ struct State {
 	accesskit_node_id pendingRelease = 0;
 	double releaseTime = 0;
 	double lastPoll = 0;
+
+	// What was typed into the Library menu's sign-in boxes. Rack builds
+	// new, empty boxes each time the menu opens, and ours closes after
+	// each box is edited, so the text is kept here and put back into the
+	// boxes when the menu is built again. The password is kept only in
+	// memory, and only until signing in is tried.
+	std::string libraryEmail, libraryPassword;
+	// Signing in: Rack's sign-in status (shown beside "Log in") is spoken
+	// as it changes, until the sign-in succeeds or fails
+	bool watchingLogin = false;
+	std::string lastLoginStatus;
+	double loginWatchEnd = 0;
 };
 
 State S;
@@ -417,13 +504,11 @@ std::string cableColourName(NVGcolor c) {
 // settings.
 bool speakCableColours = true;
 
-// "a red cable", "an orange cable"
-std::string aCable(NVGcolor c) {
-	std::string name = cableColourName(c);
-	bool vowel = !name.empty() && std::string("aeiouAEIOU").find(name[0]) != std::string::npos;
-	return (vowel ? "an " : "a ") + name + " cable";
-}
+// Whether a mapped control says its mapping, such as "mapped to CC 1 from
+// KeyStep". Control+Shift+M turns it on and off; saved like the above.
+bool speakMappings = true;
 
+// What a port is connected to: "connected to VCO Saw output, red cable"
 std::string describeConnections(PortWidget* pw) {
 	std::vector<std::string> ends;
 	for (CableWidget* cw : APP->scene->rack->getCompleteCablesOnPort(pw)) {
@@ -436,11 +521,11 @@ std::string describeConnections(PortWidget* pw) {
 			continue;
 		auto& infos = (pw->type == engine::Port::INPUT) ? other->outputInfos : other->inputInfos;
 		std::string portName = (otherId >= 0 && otherId < (int) infos.size()) ? infos[otherId]->getFullName() : "port";
-		ends.push_back("to " + moduleLabel(other) + " " + portName + (speakCableColours ? " by " + aCable(cw->color) : std::string()));
+		ends.push_back(moduleLabel(other) + " " + portName + (speakCableColours ? ", " + cableColourName(cw->color) + " cable" : std::string()));
 	}
 	if (ends.empty())
 		return "not connected";
-	std::string text = "connected";
+	std::string text = "connected to";
 	for (size_t i = 0; i < ends.size(); i++)
 		text += (i == 0 ? " " : (i + 1 == ends.size() ? ", and " : ", ")) + ends[i];
 	return text;
@@ -463,6 +548,547 @@ std::string textFieldLabel(ui::TextField* tf) {
 	if (label.empty())
 		label = tf->multiline ? "Text" : "Text box";
 	return tf->password ? label + ", password" : label;
+}
+
+// --- Cells of Rack's MIDI-CC, MIDI-Gate, CV-CC and CV-Gate ---
+//
+// Each of these modules has 16 cells, each holding a CC number or a note.
+// Clicking a cell makes it learn: MIDI-CC and MIDI-Gate take the next
+// controller moved or note played, and on all four a number or note name
+// can be typed, then Enter. The cells are Rack's own internal widgets, so
+// they are found by where they sit: the text displays in the module's MIDI
+// display other than its driver, device and channel. If a later Rack
+// changes them, there are no cells to Tab to, rather than wrong ones.
+
+enum CellKind { CELLS_NONE, CELLS_CC, CELLS_NOTE };
+
+CellKind cellKind(ModuleWidget* mw) {
+	if (!mw || !mw->model || !mw->model->plugin || mw->model->plugin->slug != "Core")
+		return CELLS_NONE;
+	const std::string& slug = mw->model->slug;
+	if (slug == "MIDICCToCVInterface" || slug == "CV-CC")
+		return CELLS_CC;
+	if (slug == "MIDITriggerToCVInterface" || slug == "CV-Gate")
+		return CELLS_NOTE;
+	return CELLS_NONE;
+}
+
+// MIDI-CC and MIDI-Gate learn from MIDI coming in; CV-CC and CV-Gate send
+// MIDI out, so their cells can only be typed
+bool cellsLearnFromMidi(ModuleWidget* mw) {
+	const std::string& slug = mw->model->slug;
+	return slug == "MIDICCToCVInterface" || slug == "MIDITriggerToCVInterface";
+}
+
+// The 16 cells, in Rack's order: left to right, then top to bottom
+std::vector<app::LedDisplayChoice*> gridCells(ModuleWidget* mw) {
+	std::vector<app::LedDisplayChoice*> out;
+	if (!cellKind(mw))
+		return out;
+	std::function<void(widget::Widget*)> find = [&](widget::Widget* w) {
+		if (app::MidiDisplay* d = dynamic_cast<app::MidiDisplay*>(w)) {
+			for (widget::Widget* c : d->children) {
+				app::LedDisplayChoice* ch = dynamic_cast<app::LedDisplayChoice*>(c);
+				if (ch && ch != d->driverChoice && ch != d->deviceChoice && ch != d->channelChoice)
+					out.push_back(ch);
+			}
+			return;
+		}
+		for (widget::Widget* child : w->children)
+			find(child);
+	};
+	find(mw);
+	if (out.size() != 16)
+		out.clear();
+	return out;
+}
+
+// The text Rack shows in a display, such as a MIDI-Map slot or a cell.
+// They set it each frame, in step().
+std::string slotText(app::LedDisplayChoice* c) {
+	c->step();
+	return c->text;
+}
+
+bool cellLearning(app::LedDisplayChoice* c) {
+	return c && APP->event->getSelectedWidget() == c;
+}
+
+// Named like the port below it: "Cell 3", or "Gate 3" on MIDI-Gate
+std::string cellLabel(ModuleWidget* mw, int index) {
+	bool gate = mw->model->slug == "MIDITriggerToCVInterface";
+	return string::f(gate ? "Gate %d" : "Cell %d", index + 1);
+}
+
+// "CC 21", "note C sharp 4", "no CC", with ", learning" while it learns
+std::string cellValue(ModuleWidget* mw, app::LedDisplayChoice* c) {
+	bool cc = cellKind(mw) == CELLS_CC;
+	std::string text = slotText(c);
+	std::string value;
+	if (text.empty() || text == "--")
+		value = cc ? "no CC" : "no note";
+	else if (cc)
+		value = "CC " + text;
+	else {
+		size_t sharp = text.find('#');
+		if (sharp != std::string::npos)
+			text = text.substr(0, sharp) + " sharp " + text.substr(sharp + 1);
+		value = "note " + text;
+	}
+	if (cellLearning(c))
+		value += ", learning";
+	return value;
+}
+
+std::string cellHelp(ModuleWidget* mw) {
+	bool cc = cellKind(mw) == CELLS_CC;
+	if (cellsLearnFromMidi(mw))
+		return cc ? "Press Enter, then move a controller, or type a CC number and press Enter"
+			: "Press Enter, then play a note, or type a note such as C4 or F#3 and press Enter";
+	return cc ? "Press Enter, then type a CC number and press Enter"
+		: "Press Enter, then type a note such as C4 or F#3 and press Enter";
+}
+
+// A latching button: one that stays pressed when clicked, until clicked
+// again, such as Fundamental Mutes' mutes. Rack's latching buttons (VCVLatch,
+// VCVLightLatch, the latching LED bezels) are SvgSwitches marked latch. Only
+// those with two positions count, as a toggle has two states.
+bool isLatch(app::ParamWidget* pw) {
+	app::SvgSwitch* sw = dynamic_cast<app::SvgSwitch*>(pw);
+	engine::ParamQuantity* pq = pw ? pw->getParamQuantity() : NULL;
+	return sw && sw->latch && !sw->momentary && pq && pq->getMaxValue() - pq->getMinValue() == 1.f;
+}
+
+// --- MIDI-Map's slots ---
+//
+// Each slot holds one mapping: a CC and a control. Rack shows as many as are
+// used, plus one empty one. Clicking a slot makes it learn: Rack then takes
+// the next control touched and the next controller moved, in either order.
+// While a slot learns, Rack draws it highlighted, which is how we tell.
+// Right-clicking a slot clears it.
+
+bool isMidiMap(ModuleWidget* mw) {
+	return mw && mw->model && mw->model->plugin && mw->model->plugin->slug == "Core" && mw->model->slug == "MIDI-Map";
+}
+
+// stoermelder PackOne's MIDI-CAT maps CCs and notes to controls. Its slots
+// are built like MIDI-Map's (a list of LedDisplayChoices that learn when
+// selected, highlighted while they learn), but they read differently, and
+// right-clicking one opens its menu rather than clearing it. What a slot
+// holds is read from the module's saved data, which is exact, rather than
+// from its text, which scrolls.
+// MIDI-CAT XL is the same module with a larger panel and no MIDI device
+// displays on it.
+bool isMidiCat(ModuleWidget* mw) {
+	return mw && mw->module && mw->model && mw->model->plugin && mw->model->plugin->slug == "Stoermelder-P1"
+		&& (mw->model->slug == "MidiCat" || mw->model->slug == "MidiCatXl");
+}
+
+// PackOne's CV-MAP and CV-PAM have slots built like MIDI-CAT's, from the
+// same code. CV-MAP's slots take a control from a channel of one of its
+// two polyphonic inputs; CV-PAM's slots send a control's changes to a
+// channel of one of its two polyphonic outputs. There is no MIDI to learn:
+// a slot is mapped once it has a control, and then the module moves on to
+// learn its next empty slot, as Rack's MIDI-Map does.
+bool isCvMapper(ModuleWidget* mw) {
+	return mw && mw->module && mw->model && mw->model->plugin && mw->model->plugin->slug == "Stoermelder-P1"
+		&& (mw->model->slug == "CVMap" || mw->model->slug == "CVPam");
+}
+
+// A PackOne module whose slots are read from its saved data
+bool isPackOneMapper(ModuleWidget* mw) {
+	return isMidiCat(mw) || isCvMapper(mw);
+}
+
+// A module whose slots we list: MIDI-Map, MIDI-CAT, CV-MAP or CV-PAM
+bool isMapper(ModuleWidget* mw) {
+	return isMidiMap(mw) || isPackOneMapper(mw);
+}
+
+// One of the slots of MIDI-CAT, CV-MAP or CV-PAM, from its saved data
+struct CatSlot {
+	int cc = -1;
+	int note = -1;
+	int64_t moduleId = -1;
+	int paramId = 0;
+	std::string label;
+	// CV-MAP: the input channel feeding it, 0 to 31 (channels 1 to 16 of
+	// input 1, then of input 2)
+	int input = -1;
+	bool empty() const { return cc < 0 && note < 0 && moduleId < 0; }
+	bool hasMidi() const { return cc >= 0 || note >= 0; }
+};
+
+// The slots in use plus one empty one, as MIDI-CAT, CV-MAP or CV-PAM show
+// them, and MIDI-CAT's MIDI input device
+bool isMicroMap(ModuleWidget* mw);
+
+std::vector<CatSlot> midiCatData(ModuleWidget* mw, std::string* device = NULL) {
+	std::vector<CatSlot> out;
+	if (!isPackOneMapper(mw) && !isMicroMap(mw))
+		return out;
+	json_t* root = mw->module->dataToJson();
+	if (!root)
+		return out;
+	json_t* maps = json_object_get(root, "maps");
+	size_t i;
+	json_t* m;
+	json_array_foreach(maps, i, m) {
+		CatSlot s;
+		if (json_t* j = json_object_get(m, "cc")) s.cc = json_integer_value(j);
+		if (json_t* j = json_object_get(m, "note")) s.note = json_integer_value(j);
+		if (json_t* j = json_object_get(m, "moduleId")) s.moduleId = json_integer_value(j);
+		if (json_t* j = json_object_get(m, "paramId")) s.paramId = json_integer_value(j);
+		if (json_t* j = json_object_get(m, "label")) s.label = json_string_value(j) ? json_string_value(j) : "";
+		if (json_t* j = json_object_get(m, "input")) s.input = json_integer_value(j);
+		out.push_back(s);
+	}
+	if (device) {
+		json_t* name = json_object_get(json_object_get(root, "midiInput"), "deviceName");
+		*device = (name && json_string_value(name)) ? json_string_value(name) : "";
+	}
+	json_decref(root);
+	return out;
+}
+
+// "C sharp 4", from a MIDI note number, named as Rack and MIDI-CAT name them
+std::string noteSpoken(int note) {
+	static const char* names[] = {"C", "C sharp", "D", "D sharp", "E", "F", "F sharp", "G", "G sharp", "A", "A sharp", "B"};
+	if (note < 0 || note > 127)
+		return "";
+	return string::f("%s %d", names[note % 12], note / 12 - 1);
+}
+
+// "CC 7", "note C 4", "CC 7 and note C 4", or "" for a MIDI-CAT slot
+std::string catMidiText(const CatSlot& s) {
+	std::string out;
+	if (s.cc >= 0)
+		out = string::f("CC %d", s.cc);
+	if (s.note >= 0)
+		out += (out.empty() ? "note " : " and note ") + noteSpoken(s.note);
+	return out;
+}
+
+// MIDI-Map's slots, in order: the text displays in its scrolling list
+std::vector<app::LedDisplayChoice*> midiMapSlots(ModuleWidget* mw) {
+	std::vector<app::LedDisplayChoice*> out;
+	std::function<void(widget::Widget*)> find = [&](widget::Widget* w) {
+		// Only those in MIDI-Map's own list, not its driver, device and
+		// channel, which are inside Rack's scrolling rack like everything
+		if (app::LedDisplayChoice* c = dynamic_cast<app::LedDisplayChoice*>(w)) {
+			ui::ScrollWidget* scroll = c->getAncestorOfType<ui::ScrollWidget>();
+			if (scroll && scroll->getAncestorOfType<ModuleWidget>() == mw)
+				out.push_back(c);
+		}
+		for (widget::Widget* child : w->children)
+			find(child);
+	};
+	find(mw);
+	return out;
+}
+
+// While a slot learns, Rack gives it a background colour (in its step())
+bool slotLearning(app::LedDisplayChoice* c) {
+	if (!c)
+		return false;
+	c->step();
+	return c->bgColor.a > 0.f;
+}
+
+bool slotEmpty(const std::string& text) {
+	return text.empty() || text == "Unmapped" || text == "Mapping...";
+}
+
+// The MIDI-CAT, CV-MAP or CV-PAM module holding a slot, and the slot's
+// place in its list, or NULL for a MIDI-Map slot
+ModuleWidget* slotMidiCat(app::LedDisplayChoice* c, int* index) {
+	ModuleWidget* mw = c ? c->getAncestorOfType<ModuleWidget>() : NULL;
+	if (!isPackOneMapper(mw))
+		return NULL;
+	std::vector<app::LedDisplayChoice*> slots = midiMapSlots(mw);
+	auto it = std::find(slots.begin(), slots.end(), c);
+	*index = it == slots.end() ? -1 : (int) (it - slots.begin());
+	return mw;
+}
+
+// What a slot of MIDI-CAT, CV-MAP or CV-PAM holds, or an empty slot for a
+// MIDI-Map one
+CatSlot catSlotFor(app::LedDisplayChoice* c, bool* isCat = NULL) {
+	int index = -1;
+	ModuleWidget* mw = slotMidiCat(c, &index);
+	if (isCat)
+		*isCat = mw != NULL;
+	std::vector<CatSlot> data = midiCatData(mw);
+	return (index >= 0 && index < (int) data.size()) ? data[index] : CatSlot();
+}
+
+// Whether a slot of either module holds nothing
+bool slotIsEmpty(app::LedDisplayChoice* c) {
+	bool cat = false;
+	CatSlot s = catSlotFor(c, &cat);
+	return cat ? s.empty() : slotEmpty(slotText(c));
+}
+
+// The slots Rack shows: up to the last one in use, then one more, as Rack
+// works it out. PackOne's modules show all their slots, but we list as many
+// as Rack's MIDI-Map would, which is also how many they save.
+int slotCount(const std::vector<app::LedDisplayChoice*>& slots) {
+	if (!slots.empty()) {
+		ModuleWidget* mw = slots[0]->getAncestorOfType<ModuleWidget>();
+		if (isPackOneMapper(mw))
+			return std::max(1, std::min((int) midiCatData(mw).size(), (int) slots.size()));
+	}
+	int last = -1;
+	for (int i = 0; i < (int) slots.size(); i++)
+		if (!slotEmpty(slotText(slots[i])) || slotLearning(slots[i]))
+			last = i;
+	return std::min(last + 2, (int) slots.size());
+}
+
+std::string slotLabel(int index) {
+	return string::f("Slot %d", index + 1);
+}
+
+std::string moduleName(ModuleWidget* mw);
+
+// The mapped controls of the patch, by the text a MIDI-Map slot shows for
+// each, such as "CC21: Frequency (VCO)", giving the module and control as we
+// speak them, such as "VCO 2 Frequency". Rack's text doesn't say which of
+// several VCOs it is; matching the mapping's own CC tells most apart.
+typedef std::map<std::string, std::string> SlotTargets;
+
+SlotTargets slotTargets() {
+	SlotTargets out;
+	for (widget::Widget* w : APP->scene->rack->getModuleContainer()->children) {
+		ModuleWidget* mw = dynamic_cast<ModuleWidget*>(w);
+		if (!mw || !mw->module || !mw->model)
+			continue;
+		for (ParamWidget* pw : mw->getParams()) {
+			engine::ParamQuantity* pq = pw->getParamQuantity();
+			engine::ParamHandle* h = pq ? APP->engine->getParamHandle(mw->module->id, pw->paramId) : NULL;
+			if (!h)
+				continue;
+			std::string text = pq->name + " (" + mw->model->name + ")";
+			if (h->text.compare(0, 2, "CC") == 0)
+				text = h->text + ": " + text;
+			out.insert(std::make_pair(text, moduleName(mw) + " " + pq->getLabel()));
+		}
+	}
+	return out;
+}
+
+// "CC 21, VCO Frequency", "no CC, VCO Frequency", "CC 21, no control" or
+// "unmapped", with ", learning" while it learns. Rack shows "CC21: ".
+// The control a MIDI-CAT slot maps, as we speak it: "Mutes Mute 1", or ""
+std::string catControl(const CatSlot& s) {
+	if (s.moduleId < 0)
+		return "";
+	ModuleWidget* mw = APP->scene->rack->getModule(s.moduleId);
+	engine::ParamQuantity* pq = (mw && mw->module) ? mw->module->getParamQuantity(s.paramId) : NULL;
+	return pq ? moduleName(mw) + " " + pq->getLabel() : "";
+}
+
+// A MIDI-CAT slot: "note C 4, Mutes Mute 1", "CC 7, no control", "no MIDI,
+// VCO Frequency", or "unmapped", then its label if it has one, as MIDI-CAT
+// shows the label in place of the control
+std::string catSlotValue(const CatSlot& s) {
+	if (s.empty())
+		return "unmapped";
+	std::string midi = catMidiText(s);
+	std::string control = catControl(s);
+	std::string value = (midi.empty() ? "no MIDI" : midi) + ", " + (control.empty() ? "no control" : control);
+	if (!s.label.empty())
+		value += ", labelled " + s.label;
+	return value;
+}
+
+// Where a CV-MAP slot's CV comes from, "input 1 channel 3", or where a
+// CV-PAM slot's goes, "output 2 channel 1", as their panels show "In03" and
+// "Ch17"
+std::string cvRoute(ModuleWidget* mw, int index, const CatSlot& s) {
+	bool pam = mw && mw->model->slug == "CVPam";
+	int channel = pam ? index : (s.input >= 0 ? s.input : index);
+	if (channel < 0)
+		return "";
+	return string::f("%s %d channel %d", pam ? "output" : "input", channel / 16 + 1, channel % 16 + 1);
+}
+
+// A CV-MAP slot: "input 1 channel 3, VCO Frequency". A CV-PAM slot, whose
+// control is the source: "VCO Frequency, output 1 channel 3". Or
+// "unmapped".
+std::string cvSlotValue(ModuleWidget* mw, int index, const CatSlot& s) {
+	std::string control = catControl(s);
+	if (control.empty())
+		return "unmapped";
+	std::string route = cvRoute(mw, index, s);
+	if (mw && mw->model->slug == "CVPam")
+		return control + ", " + route;
+	return route + ", " + control;
+}
+
+// PackOne's µMAP maps one control, with a Map button rather than slots:
+// pressing it selects it, and it learns the control under the mouse pointer
+// when the selection ends, as a click on a control does.
+bool isMicroMap(ModuleWidget* mw) {
+	return mw && mw->module && mw->model && mw->model->plugin && mw->model->plugin->slug == "Stoermelder-P1" && mw->model->slug == "CVMapMicro";
+}
+
+// µMAP's Map button, its parameter 0
+bool isMicroMapButton(app::ParamWidget* pw) {
+	return pw && pw->paramId == 0 && isMicroMap(pw->getAncestorOfType<ModuleWidget>());
+}
+
+// What µMAP maps: "mapped to VCO Frequency", or "unmapped", with
+// ", learning" while its button is selected
+std::string microValue(app::ParamWidget* pw) {
+	std::vector<CatSlot> data = midiCatData(pw->getAncestorOfType<ModuleWidget>());
+	std::string control = data.empty() ? "" : catControl(data[0]);
+	std::string value = control.empty() ? "unmapped" : "mapped to " + control;
+	if (APP->event->getSelectedWidget() == pw)
+		value += ", learning";
+	return value;
+}
+
+std::string slotValue(app::LedDisplayChoice* c, const SlotTargets* targets = NULL) {
+	int index = -1;
+	ModuleWidget* pm = slotMidiCat(c, &index);
+	if (pm) {
+		CatSlot cs = catSlotFor(c);
+		std::string v = isCvMapper(pm) ? cvSlotValue(pm, index, cs) : catSlotValue(cs);
+		return v + (slotLearning(c) ? ", learning" : "");
+	}
+	std::string t = slotText(c);
+	SlotTargets own;
+	if (!targets && !slotEmpty(t)) {
+		own = slotTargets();
+		targets = &own;
+	}
+	std::string value;
+	if (slotEmpty(t))
+		value = "unmapped";
+	else {
+		bool hasCc = t.compare(0, 2, "CC") == 0;
+		std::string rest = t;
+		if (hasCc) {
+			size_t colon = t.find(':');
+			rest = colon == std::string::npos ? "" : t.substr(colon + 1);
+			size_t start = rest.find_first_not_of(' ');
+			rest = start == std::string::npos ? "" : rest.substr(start);
+		}
+		auto found = targets->find(t);
+		if (found != targets->end())
+			rest = found->second;
+		value = (hasCc ? string::f("CC %d, ", std::atoi(t.c_str() + 2)) : std::string("no CC, ")) + (rest.empty() ? "no control" : rest);
+	}
+	if (slotLearning(c))
+		value += ", learning";
+	return value;
+}
+
+// The slot of a MIDI-Map module, or NULL if either has gone
+app::LedDisplayChoice* slotFor(int64_t moduleId, int index, std::vector<app::LedDisplayChoice*>* slotsOut = NULL) {
+	ModuleWidget* mm = APP->scene->rack->getModule(moduleId);
+	std::vector<app::LedDisplayChoice*> slots;
+	if (isMapper(mm))
+		slots = midiMapSlots(mm);
+	if (slotsOut)
+		*slotsOut = slots;
+	return (index >= 0 && index < (int) slots.size()) ? slots[index] : NULL;
+}
+
+void learnSlot();
+void chooseSlotControl();
+void unmapSlot(const Item& item);
+ModuleWidget* catModuleLearning();
+void catMapModule();
+void microLearn(app::ParamWidget* pw);
+void microChooseControl();
+bool unmapFromMenu(widget::Widget* w);
+
+// What a control is mapped to, by MIDI-Map or another module, as Rack shows
+// it in the control's menu beside Unmap, then the MIDI device it comes
+// from: "mapped to CC 1 from KeyStep", or "" if none
+// The MIDI device of the MIDI-Map module holding a control's mapping:
+// "from KeyStep", "from no MIDI device", or "" if no MIDI-Map holds it (it
+// may be another mapping module). The mapping is found by the text its slot
+// shows, as in slotTargets.
+std::string mappingDevice(ModuleWidget* target, engine::ParamQuantity* pq, const std::string& handleText) {
+	if (!target || !target->model || !pq)
+		return "";
+	std::string text = pq->name + " (" + target->model->name + ")";
+	if (handleText.compare(0, 2, "CC") == 0)
+		text = handleText + ": " + text;
+	for (widget::Widget* w : APP->scene->rack->getModuleContainer()->children) {
+		ModuleWidget* mm = dynamic_cast<ModuleWidget*>(w);
+		if (!isMidiMap(mm))
+			continue;
+		bool holds = false;
+		for (app::LedDisplayChoice* c : midiMapSlots(mm))
+			if (slotText(c) == text)
+				holds = true;
+		if (!holds)
+			continue;
+		midi::Port* port = NULL;
+		std::function<void(widget::Widget*)> find = [&](widget::Widget* x) {
+			if (app::MidiDisplay* d = dynamic_cast<app::MidiDisplay*>(x)) {
+				if (d->deviceChoice)
+					port = d->deviceChoice->port;
+				return;
+			}
+			for (widget::Widget* child : x->children)
+				find(child);
+		};
+		find(mm);
+		midi::Device* device = port ? port->getDevice() : NULL;
+		std::string name = device ? device->getName() : "";
+		return name.empty() ? "from no MIDI device" : "from " + name;
+	}
+	return "";
+}
+
+std::string mappingText(engine::Module* m, int paramId) {
+	if (!speakMappings)
+		return "";
+	engine::ParamHandle* h = m ? APP->engine->getParamHandle(m->id, paramId) : NULL;
+	if (!h)
+		return "";
+	const std::string& t = h->text;
+	// PackOne's CV modules name their mappings "CV-MAP Slot 01", "CV-PAM
+	// Ch01" and "µMAP"
+	if (t.compare(0, 12, "CV-MAP Slot ") == 0)
+		return string::f("mapped by CV-MAP, slot %d", std::atoi(t.c_str() + 12));
+	if (t.compare(0, 9, "CV-PAM Ch") == 0)
+		return string::f("mapped by CV-PAM, slot %d", std::atoi(t.c_str() + 9));
+	if (t == "\xC2\xB5MAP")
+		return "mapped by micro MAP";
+	// MIDI-CAT names its mappings "MIDI-CAT cc07 note C4": read the slot
+	// that holds this control instead
+	if (t.compare(0, 8, "MIDI-CAT") == 0) {
+		for (widget::Widget* w : APP->scene->rack->getModuleContainer()->children) {
+			ModuleWidget* mc = dynamic_cast<ModuleWidget*>(w);
+			if (!isMidiCat(mc))
+				continue;
+			std::string device;
+			for (const CatSlot& s : midiCatData(mc, &device)) {
+				if (s.moduleId != m->id || s.paramId != paramId)
+					continue;
+				std::string midi = catMidiText(s);
+				if (midi.empty())
+					return "mapped by " + moduleName(mc) + ", with no MIDI yet";
+				return "mapped to " + midi + (device.empty() ? " from no MIDI device" : " from " + device);
+			}
+		}
+		return "mapped by MIDI-CAT";
+	}
+	std::string out;
+	if (t.size() > 2 && t.compare(0, 2, "CC") == 0 && std::isdigit((unsigned char) t[2]))
+		out = string::f("mapped to CC %d", std::atoi(t.c_str() + 2));
+	else
+		out = t.empty() ? "mapped" : "mapped to " + t;
+	ModuleWidget* mw = APP->scene->rack->getModule(m->id);
+	engine::ParamQuantity* pq = m->getParamQuantity(paramId);
+	std::string device = mappingDevice(mw, pq, t);
+	return device.empty() ? out : out + " " + device;
 }
 
 // One control or port of a module, with its place on the panel
@@ -497,6 +1123,41 @@ void sortByPanel(std::vector<Entry>& es) {
 			return a.cx < b.cx;
 		});
 		i = j;
+	}
+}
+
+// VoiceOver and Orca read a text box's text only from text runs, its
+// children: one run per line here, each ending with its line break. The
+// caret is put at the start, since the text is edited in a dialog.
+void addTextRuns(NodeDesc& box, int64_t mid, int field, std::vector<NodeDesc>& rest, std::set<accesskit_node_id>& seen) {
+	const std::string& text = box.value;
+	size_t start = 0;
+	for (int line = 0; ; line++) {
+		size_t nl = text.find('\n', start);
+		size_t end = (nl == std::string::npos) ? text.size() : nl + 1;
+		NodeDesc run;
+		run.id = idFor(mid, KIND_TEXT_RUN, field * 100000 + line);
+		if (!seen.insert(run.id).second)
+			break;
+		run.role = ACCESSKIT_ROLE_TEXT_RUN;
+		run.value = text.substr(start, end - start);
+		// Bytes in each UTF-8 character, by its first byte
+		for (size_t i = 0; i < run.value.size();) {
+			unsigned char c = run.value[i];
+			size_t len = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xe ? 3 : (c >> 3) == 0x1e ? 4 : 1;
+			len = std::min(len, run.value.size() - i);
+			run.charLengths.push_back((uint8_t) len);
+			i += len;
+		}
+		run.hasBounds = box.hasBounds;
+		run.x0 = box.x0; run.y0 = box.y0; run.x1 = box.x1; run.y1 = box.y1;
+		box.children.push_back(run.id);
+		if (!box.caretRun)
+			box.caretRun = run.id;
+		rest.push_back(run);
+		if (nl == std::string::npos || line >= 99999)
+			break;
+		start = end;
 	}
 }
 
@@ -555,6 +1216,21 @@ void describe() {
 			if (sw && sw->momentary) {
 				n.role = ACCESSKIT_ROLE_BUTTON;
 				n.actions = {ACCESSKIT_ACTION_FOCUS, ACCESSKIT_ACTION_CLICK};
+				if (isMicroMapButton(pw)) {
+					n.label = "Map";
+					n.value = microValue(pw);
+					n.description = "Press Enter, then move to a knob, switch or button of another module and press Enter on it. Delete unmaps.";
+					if (!platformReadsTextValue)
+						n.description = n.value + ". " + n.description;
+				}
+			}
+			else if (isLatch(pw)) {
+				// A latching button, such as Mutes' mutes: pressed or not
+				bool pressed = pq->getValue() > pq->getMinValue();
+				n.role = ACCESSKIT_ROLE_BUTTON;
+				n.toggled = pressed ? 1 : 0;
+				n.stateText = pressed ? "pressed" : "not pressed";
+				n.actions = {ACCESSKIT_ACTION_FOCUS, ACCESSKIT_ACTION_CLICK};
 			}
 			else {
 				n.role = ACCESSKIT_ROLE_SLIDER;
@@ -567,6 +1243,24 @@ void describe() {
 				n.actions = {ACCESSKIT_ACTION_FOCUS, ACCESSKIT_ACTION_INCREMENT, ACCESSKIT_ACTION_DECREMENT};
 				if (sw)
 					n.actions.push_back(ACCESSKIT_ACTION_CLICK);
+				if (!platformReadsTextValue) {
+					// AT-SPI would give only the raw number, such as 2.65 for a
+					// frequency Rack shows as 6.28 Hz, so give no number and put
+					// the value as Rack shows it first in the description. The
+					// screen reader speaks the description when it changes.
+					n.hasRange = false;
+					n.description = n.description.empty() ? n.value : n.value + ". " + n.description;
+				}
+			}
+			// Its mapping last, such as "mapped to CC 1": after the value as
+			// focus arrives, or at the end of the description where the
+			// value is there too (Linux)
+			std::string mapping = mappingText(mw->module, pw->paramId);
+			if (!mapping.empty()) {
+				if (!platformReadsTextValue)
+					n.description = n.description.empty() ? mapping : n.description + ". " + mapping;
+				else if (n.id == S.mappingOn)
+					n.valueSuffix = mapping;
 			}
 			setBounds(n, pw);
 			e.item = {KIND_PARAM, mid, pw->paramId};
@@ -587,7 +1281,11 @@ void describe() {
 				n.role = ACCESSKIT_ROLE_BUTTON;
 				n.label = pi->getFullName();
 				n.value = describeConnections(pw);
+				// A port's name, then what it is connected to
+				n.valueInLabel = platformReadsValueFirst();
 				n.description = pi->getDescription();
+				if (!platformReadsTextValue && !n.value.empty())
+					n.description = n.description.empty() ? n.value : n.value + ". " + n.description;
 				n.actions = {ACCESSKIT_ACTION_FOCUS, ACCESSKIT_ACTION_CLICK};
 				setBounds(n, pw);
 				e.item = {kind, mid, pw->portId};
@@ -613,14 +1311,79 @@ void describe() {
 			// Never read out a password
 			n.value = tf->password ? "" : tf->text;
 			n.description = "Press Enter to edit";
+			if (!platformReadsTextValue && !tf->password) {
+				// The first line, so the screen reader says what the box holds
+				std::string first = tf->text.substr(0, tf->text.find('\n'));
+				if (!trim(first).empty())
+					n.description = first + ". " + n.description;
+			}
 			n.actions = {ACCESSKIT_ACTION_FOCUS, ACCESSKIT_ACTION_CLICK};
 			setBounds(n, tf);
+			// Only the first line is read; Enter opens all of it
+			n.value = n.value.substr(0, n.value.find('\n'));
+			if (!n.value.empty() && n.value.back() == '\r')
+				n.value.pop_back();
+			if (platformNeedsTextRuns())
+				addTextRuns(n, mid, (int) i, rest, seen);
 			e.item = {KIND_TEXT, mid, (int) i};
 			placeEntry(e, tf, mw);
 			entries.push_back(e);
 		}
 
-		// A module with nothing to Tab to, such as MIDI-Map or Blank, gets
+		// The cells of MIDI-CC, MIDI-Gate, CV-CC and CV-Gate
+		std::vector<app::LedDisplayChoice*> cells = gridCells(mw);
+		for (size_t i = 0; i < cells.size(); i++) {
+			Entry e;
+			NodeDesc& n = e.node;
+			n.id = idFor(mid, KIND_CELL, (int) i);
+			if (!seen.insert(n.id).second)
+				continue;
+			n.role = ACCESSKIT_ROLE_BUTTON;
+			n.label = cellLabel(mw, (int) i);
+			n.value = cellValue(mw, cells[i]);
+			n.valueInLabel = platformReadsValueFirst();
+			n.description = cellHelp(mw);
+			if (!platformReadsTextValue)
+				n.description = n.value + ". " + n.description;
+			n.actions = {ACCESSKIT_ACTION_FOCUS, ACCESSKIT_ACTION_CLICK};
+			setBounds(n, cells[i]);
+			e.item = {KIND_CELL, mid, (int) i};
+			placeEntry(e, cells[i], mw);
+			entries.push_back(e);
+		}
+
+		// The slots of MIDI-Map or MIDI-CAT
+		if (isMapper(mw)) {
+			std::vector<app::LedDisplayChoice*> slots = midiMapSlots(mw);
+			int count = slotCount(slots);
+			SlotTargets targets = slotTargets();
+			for (int i = 0; i < count; i++) {
+				Entry e;
+				NodeDesc& n = e.node;
+				n.id = idFor(mid, KIND_MAP_SLOT, i);
+				if (!seen.insert(n.id).second)
+					continue;
+				n.role = ACCESSKIT_ROLE_BUTTON;
+				n.label = slotLabel(i);
+				n.value = slotValue(slots[i], &targets);
+				n.valueInLabel = platformReadsValueFirst();
+				if (isMidiCat(mw))
+					n.description = "Press Enter, then move to a knob, switch or button and press Enter on it, then move a controller or press a key or pad. Delete unmaps. Control+M for the slot's settings.";
+				else if (isCvMapper(mw))
+					n.description = "Press Enter, then move to a knob, switch or button and press Enter on it. Delete unmaps. Control+M for the slot's settings.";
+				else
+					n.description = "Press Enter, then move to a knob, switch or button and press Enter on it, then move a controller. Delete unmaps.";
+				if (!platformReadsTextValue)
+					n.description = n.value + ". " + n.description;
+				n.actions = {ACCESSKIT_ACTION_FOCUS, ACCESSKIT_ACTION_CLICK};
+				setBounds(n, slots[i]);
+				e.item = {KIND_MAP_SLOT, mid, i};
+				placeEntry(e, slots[i], mw);
+				entries.push_back(e);
+			}
+		}
+
+		// A module with nothing to Tab to, such as Blank, gets
 		// one button for its menu, so it can still be reached and used
 		if (entries.empty()) {
 			Entry e;
@@ -640,6 +1403,16 @@ void describe() {
 		for (Entry& e : entries) {
 			// Screen readers' own "show menu" commands open our menu
 			e.node.actions.push_back(ACCESSKIT_ACTION_SHOW_CONTEXT_MENU);
+			// Screen readers that don't read group names (VoiceOver) read a
+			// control's value before its name, so put the module's name in
+			// front of the value where there is one, so it is heard first.
+			// Text boxes keep it on the name, as their value has text runs.
+			if (e.node.id == S.moduleNameOn) {
+				if (!e.node.value.empty() && e.item.kind != KIND_TEXT)
+					e.node.valuePrefix = group.label + ", ";
+				else
+					e.node.label = group.label + ", " + e.node.label;
+			}
 			group.children.push_back(e.node.id);
 			order.push_back(e.node.id);
 			items[e.node.id] = e.item;
@@ -675,10 +1448,20 @@ void describe() {
 
 accesskit_node* makeNode(const NodeDesc& d) {
 	accesskit_node* n = accesskit_node_new(d.role);
-	if (!d.label.empty())
-		accesskit_node_set_label(n, d.label.c_str());
-	if (!d.value.empty() || d.id == ANNOUNCE_ID)
-		accesskit_node_set_value(n, d.value.c_str());
+	std::string value = d.value;
+	if (!d.valueSuffix.empty())
+		value = value.empty() ? d.valueSuffix : value + ", " + d.valueSuffix;
+	if (d.valueInLabel) {
+		std::string label = d.valuePrefix + d.label + (value.empty() ? "" : ", " + value);
+		if (!label.empty())
+			accesskit_node_set_label(n, label.c_str());
+	}
+	else {
+		if (!d.label.empty())
+			accesskit_node_set_label(n, d.label.c_str());
+		if (!value.empty() || d.id == ANNOUNCE_ID)
+			accesskit_node_set_value(n, (d.valuePrefix + value).c_str());
+	}
 	if (!d.description.empty())
 		accesskit_node_set_description(n, d.description.c_str());
 	if (d.hasRange) {
@@ -687,6 +1470,8 @@ accesskit_node* makeNode(const NodeDesc& d) {
 		accesskit_node_set_max_numeric_value(n, d.max);
 		accesskit_node_set_numeric_value_step(n, d.step);
 	}
+	if (d.toggled >= 0)
+		accesskit_node_set_toggled(n, d.toggled ? ACCESSKIT_TOGGLED_TRUE : ACCESSKIT_TOGGLED_FALSE);
 	if (d.hasBounds)
 		accesskit_node_set_bounds(n, accesskit_rect_new(d.x0, d.y0, d.x1, d.y1));
 	for (accesskit_node_id c : d.children)
@@ -695,6 +1480,12 @@ accesskit_node* makeNode(const NodeDesc& d) {
 		accesskit_node_add_action(n, a);
 	if (d.id == ANNOUNCE_ID)
 		accesskit_node_set_live(n, ACCESSKIT_LIVE_POLITE);
+	if (!d.charLengths.empty())
+		accesskit_node_set_character_lengths(n, d.charLengths.size(), d.charLengths.data());
+	if (d.caretRun) {
+		accesskit_text_position caret = {d.caretRun, 0};
+		accesskit_node_set_text_selection(n, accesskit_text_selection{caret, caret});
+	}
 	return n;
 }
 
@@ -798,9 +1589,11 @@ void setAnnouncement(const std::string& text) {
 }
 
 std::string focusedValue() {
+	// A toggle button has no value: its state stands in, so a change is
+	// spoken
 	for (const NodeDesc& d : S.nodes)
 		if (d.id == S.focusId)
-			return d.value;
+			return d.value.empty() ? d.stateText : d.value;
 	return "";
 }
 
@@ -808,9 +1601,26 @@ std::string focusedValue() {
 void announce(const std::string& text);
 void clearCarry();
 
+// Where the screen reader doesn't read a module's name as focus enters it,
+// put the name at the start of the focused control (its value, or its name)
+// until focus moves or the value changes
+void noteFocusModule() {
+	if (S.focusId == S.lastFocusId)
+		return;
+	S.moduleNameOn = 0;
+	S.mappingOn = S.focusId;
+	if (platformReadsGroupNames())
+		return;
+	auto now = S.items.find(S.focusId);
+	auto before = S.items.find(S.lastFocusId);
+	if (now != S.items.end() && (before == S.items.end() || before->second.moduleId != now->second.moduleId))
+		S.moduleNameOn = S.focusId;
+}
+
 void refresh() {
 	if (!S.attached)
 		return;
+	noteFocusModule();
 	describe();
 	if (S.cableStart && !S.items.count(S.cableStart)) {
 		clearCarry();
@@ -818,10 +1628,23 @@ void refresh() {
 		return;
 	}
 	std::string value = focusedValue();
+	// Once the value changes, the module's name in front of it has been
+	// heard, and the screen reader should read only the new value
+	if ((S.moduleNameOn || S.mappingOn) && S.focusId == S.lastFocusId && value != S.lastFocusValue) {
+		S.moduleNameOn = 0;
+		S.mappingOn = 0;
+		std::lock_guard<std::recursive_mutex> lock(treeMutex);
+		for (NodeDesc& d : S.nodes) {
+			d.valuePrefix.clear();
+			d.valueSuffix.clear();
+		}
+	}
 	// While the mouse drags the focused control, keep the value from before
 	// the drag, so the final value is spoken once when it ends
 	bool holding = S.mouseDragging && S.focusId == S.lastFocusId;
-	if (!holding && S.focusId == S.lastFocusId && value != S.lastFocusValue && !S.quietValueChange && system::getTime() >= S.quietUntil)
+	// Where values go in the description (Linux), the screen reader speaks
+	// them itself when they change
+	if (platformReadsTextValue && !holding && S.focusId == S.lastFocusId && value != S.lastFocusValue && !S.quietValueChange && system::getTime() >= S.quietUntil)
 		setAnnouncement(value);
 	S.lastFocusId = S.focusId;
 	if (!holding)
@@ -833,6 +1656,7 @@ void refresh() {
 void announce(const std::string& text) {
 	if (!S.attached)
 		return;
+	noteFocusModule();
 	describe();
 	S.lastFocusId = S.focusId;
 	S.lastFocusValue = focusedValue();
@@ -964,6 +1788,17 @@ PortWidget* otherEnd(CableWidget* cw, PortWidget* pw) {
 	return pw->type == engine::Port::INPUT ? cw->outputPort : cw->inputPort;
 }
 
+// ", red cable", or nothing when cable colours aren't spoken
+std::string cableColourSuffix(NVGcolor c) {
+	return speakCableColours ? ", " + cableColourName(c) + " cable" : std::string();
+}
+
+// One cable as spoken everywhere: the port focus is on, then the other port,
+// then the colour: "VCF Cutoff input connected to VCO Saw output, red cable"
+std::string cableText(PortWidget* here, PortWidget* there, NVGcolor c, const char* verb = "connected to") {
+	return portName(here) + " " + verb + " " + portName(there) + cableColourSuffix(c);
+}
+
 accesskit_node_id nodeForPort(PortWidget* pw) {
 	if (!pw || !pw->module)
 		return 0;
@@ -1055,12 +1890,13 @@ void takeCable(int64_t cableId, bool copy) {
 	S.carryMode = copy ? CARRY_COPY : CARRY_MOVE;
 	S.carryCableId = cw->cable->id;
 	const char* kind = kindName(cableTargetKind());
+	std::string cable = cableText(pw, other, cw->color);
 	if (copy)
-		announce(string::f("Copying the cable between %s and %s. The copy stays connected to %s. Tab now moves between %ss only. Press Enter on one to connect the copy there, or Escape to cancel.",
-			portName(pw).c_str(), portName(other).c_str(), portName(other).c_str(), kind));
+		announce(string::f("Copying the cable: %s. The copy stays connected to %s. Tab now moves between %ss only. Press Enter on one to connect the copy there, or Escape to cancel.",
+			cable.c_str(), portName(other).c_str(), kind));
 	else
-		announce(string::f("Picked up the cable between %s and %s, at %s. Tab now moves between %ss only. Press Enter on one to move it there, or Escape to leave it where it is.",
-			portName(pw).c_str(), portName(other).c_str(), portName(pw).c_str(), kind));
+		announce(string::f("Picked up the cable at %s: %s. Tab now moves between %ss only. Press Enter on one to move it there, or Escape to leave it where it is.",
+			portName(pw).c_str(), cable.c_str(), kind));
 }
 
 void cancelCable() {
@@ -1080,8 +1916,8 @@ void finishTakenCable(PortWidget* from, PortWidget* to) {
 	PortWidget* fixed = otherEnd(cw, from);
 	PortWidget* out = (fixed->type == engine::Port::OUTPUT) ? fixed : to;
 	PortWidget* in = (fixed->type == engine::Port::OUTPUT) ? to : fixed;
-	if (APP->scene->rack->getCable(out, in)) {
-		announce(portName(out) + " is already connected to " + portName(in) + ". Move to another port, or press Escape to cancel.");
+	if (CableWidget* there = APP->scene->rack->getCable(out, in)) {
+		announce(cableText(to, fixed, there->color, "is already connected to") + ". Move to another port, or press Escape to cancel.");
 		return;
 	}
 	NVGcolor color = cw->color;
@@ -1089,7 +1925,7 @@ void finishTakenCable(PortWidget* from, PortWidget* to) {
 	clearCarry();
 	if (copy) {
 		addCable(out, in, &color);
-		announce("Connected a copy of the cable: " + portName(out) + " to " + portName(in) + ".");
+		announce("Copied the cable: " + cableText(to, fixed, color) + ".");
 		return;
 	}
 	// Rack's own name for this undo step
@@ -1098,7 +1934,7 @@ void finishTakenCable(PortWidget* from, PortWidget* to) {
 	removeCable(cw, h);
 	addCable(out, in, &color, h);
 	APP->history->push(h);
-	announce("Moved the cable. It now connects " + portName(out) + " to " + portName(in) + ".");
+	announce("Moved the cable: " + cableText(to, fixed, color) + ".");
 }
 
 void connectCable() {
@@ -1129,8 +1965,8 @@ void connectCable() {
 	}
 	PortWidget* out = (a->type == engine::Port::OUTPUT) ? a : b;
 	PortWidget* in = (a->type == engine::Port::OUTPUT) ? b : a;
-	if (APP->scene->rack->getCable(out, in)) {
-		announce(portName(out) + " is already connected to " + portName(in) + ". Move to another port, or press Escape to cancel.");
+	if (CableWidget* there = APP->scene->rack->getCable(out, in)) {
+		announce(cableText(b, a, there->color, "is already connected to") + ". Move to another port, or press Escape to cancel.");
 		return;
 	}
 	NVGcolor color = S.carryColor;
@@ -1138,7 +1974,7 @@ void connectCable() {
 	clearCarry();
 	addCable(out, in, hasColor ? &color : NULL);
 	CableWidget* made = APP->scene->rack->getCable(out, in);
-	announce("Connected " + portName(out) + " to " + portName(in) + (made && speakCableColours ? " with " + aCable(made->color) + "." : "."));
+	announce((made ? cableText(b, a, made->color) : portName(b) + " connected to " + portName(a)) + ".");
 }
 
 // Delete or Backspace on a port: remove the top cable, as Shift+click does
@@ -1148,10 +1984,10 @@ void deleteTopCable(PortWidget* pw) {
 		announce("Not connected.");
 		return;
 	}
-	std::string other = otherEnd(cw, pw) ? portName(otherEnd(cw, pw)) : "a port";
+	PortWidget* otherPort = otherEnd(cw, pw);
+	std::string text = (otherPort ? cableText(pw, otherPort, cw->color, "disconnected from") : portName(pw) + " disconnected") + ".";
 	removeCable(cw);
 	size_t left = APP->scene->rack->getCompleteCablesOnPort(pw).size();
-	std::string text = "Disconnected from " + other + ".";
 	if (left == 1)
 		text += " 1 cable left.";
 	else if (left > 1)
@@ -1206,7 +2042,7 @@ bool adjust(int dir, int size) {
 	if (!pq)
 		return false;
 	app::Switch* sw = dynamic_cast<app::Switch*>(pw);
-	if (sw && sw->momentary)
+	if ((sw && sw->momentary) || isLatch(pw))
 		return false;
 	float min = pq->getMinValue(), max = pq->getMaxValue();
 	float value;
@@ -1253,6 +2089,14 @@ void resetFocused() {
 		announce("Press Enter to edit the text.");
 		return;
 	}
+	if (it->second.kind == KIND_CELL) {
+		announce("Rack has no way to empty a cell. Press Enter to give it another one.");
+		return;
+	}
+	if (it->second.kind == KIND_MAP_SLOT) {
+		unmapSlot(it->second);
+		return;
+	}
 	if (PortWidget* port = portFor(it->second)) {
 		deleteTopCable(port);
 		return;
@@ -1262,6 +2106,16 @@ void resetFocused() {
 	if (!pq)
 		return;
 	app::Switch* sw = dynamic_cast<app::Switch*>(pw);
+	if (isMicroMapButton(pw)) {
+		std::string before = microValue(pw);
+		if (before.compare(0, 8, "unmapped") == 0)
+			announce("Map is already unmapped.");
+		else if (unmapFromMenu(pw))
+			announce("Map unmapped.");
+		else
+			announce("Could not unmap. This version of the module may have changed.");
+		return;
+	}
 	if (sw && sw->momentary) {
 		announce("Buttons have no value to reset.");
 		return;
@@ -1273,6 +2127,8 @@ void resetFocused() {
 	float old = pq->getValue();
 	pw->resetAction();
 	std::string value = pq->getDisplayValueString() + pq->getUnit();
+	if (isLatch(pw))
+		value = pq->getValue() > pq->getMinValue() ? "pressed" : "not pressed";
 	if (pq->getValue() == old)
 		announce(pq->getLabel() + " already at default, " + value);
 	else
@@ -1326,6 +2182,7 @@ bool editTextField(ui::TextField* tf, const std::string& label, bool refreshAfte
 	p.prompt = label + ":";
 	p.initial = tf->password ? "" : tf->text;
 	p.multiline = tf->multiline;
+	p.password = tf->password;
 	p.apply = [tf, refreshAfter](const std::string& text, int) -> std::string {
 		// setText sends Rack's change event, as typing would
 		tf->setText(text);
@@ -1369,7 +2226,7 @@ void enterValue() {
 		return;
 	}
 	app::Switch* sw = dynamic_cast<app::Switch*>(pw);
-	if (sw && sw->momentary) {
+	if ((sw && sw->momentary) || isLatch(pw)) {
 		announce("Buttons have no value to type. Press Space to press it.");
 		return;
 	}
@@ -1461,6 +2318,100 @@ void enterQuantityValue(Quantity* q) {
 		announce(q->getString());
 }
 
+// --- Learning a cell's CC or note ---
+
+app::LedDisplayChoice* cellFor(int64_t moduleId, int index, ModuleWidget** mwOut = NULL) {
+	ModuleWidget* mw = APP->scene->rack->getModule(moduleId);
+	std::vector<app::LedDisplayChoice*> cells = gridCells(mw);
+	if (index < 0 || index >= (int) cells.size())
+		return NULL;
+	if (mwOut)
+		*mwOut = mw;
+	return cells[index];
+}
+
+void stopTrackingCell() {
+	S.learnModule = -1;
+	S.learnCell = -1;
+}
+
+// Enter on a cell: learn, as clicking it does. Enter on it while it learns:
+// keep what was typed, as Rack's own Enter does.
+void learnCell() {
+	auto it = S.items.find(S.focusId);
+	if (it == S.items.end() || it->second.kind != KIND_CELL)
+		return;
+	ModuleWidget* mw = NULL;
+	app::LedDisplayChoice* c = cellFor(it->second.moduleId, it->second.index, &mw);
+	if (!c) {
+		announce("This cell no longer exists.");
+		return;
+	}
+	std::string label = cellLabel(mw, it->second.index);
+	if (cellLearning(c)) {
+		// Deselecting is what keeps a typed number in Rack
+		APP->event->setSelectedWidget(NULL);
+		stopTrackingCell();
+		announce(label + ", " + cellValue(mw, c));
+		return;
+	}
+	APP->event->setSelectedWidget(c);
+	S.learnModule = it->second.moduleId;
+	S.learnCell = it->second.index;
+	bool cc = cellKind(mw) == CELLS_CC;
+	std::string how;
+	if (cellsLearnFromMidi(mw))
+		how = cc ? "Move a controller on your MIDI device, or type a CC number and press Enter."
+			: "Play a note on your MIDI device, or type a note such as C4 or F#3 and press Enter.";
+	else
+		how = cc ? "Type a CC number and press Enter." : "Type a note such as C4 or F#3 and press Enter.";
+	announce(label + " learning. " + how + " Escape cancels.");
+}
+
+// Escape while a cell learns: stop, keeping what it had. Rack keeps a typed
+// number when the cell is deselected, so first make the typed number
+// invalid, which Rack then ignores: digits for a CC go past 127, and a
+// note is moved past G9 with an octave and sharps.
+void cancelCellLearning() {
+	ModuleWidget* mw = NULL;
+	app::LedDisplayChoice* c = cellFor(S.learnModule, S.learnCell, &mw);
+	int index = S.learnCell;
+	stopTrackingCell();
+	if (!cellLearning(c)) {
+		announce("Learning cancelled.");
+		return;
+	}
+	bool cc = cellKind(mw) == CELLS_CC;
+	for (int i = 0; i < 12 && slotText(c) != "--"; i++) {
+		widget::EventContext context;
+		widget::Widget::SelectTextEvent e;
+		e.context = &context;
+		e.codepoint = (cc || i == 0) ? '9' : '#';
+		c->onSelectText(e);
+	}
+	APP->event->setSelectedWidget(NULL);
+	announce("Learning cancelled. " + cellLabel(mw, index) + ", " + cellValue(mw, c));
+}
+
+// Each poll: a learning cell stops when Rack has learned a controller or
+// note, or when the mouse clicked elsewhere
+void checkCellLearning() {
+	if (S.learnModule < 0)
+		return;
+	ModuleWidget* mw = NULL;
+	app::LedDisplayChoice* c = cellFor(S.learnModule, S.learnCell, &mw);
+	int index = S.learnCell;
+	if (!c) {
+		stopTrackingCell();
+		announce("Learning cancelled, because the module was removed.");
+		return;
+	}
+	if (cellLearning(c))
+		return;
+	stopTrackingCell();
+	announce(cellLabel(mw, index) + " set to " + cellValue(mw, c) + ".");
+}
+
 // Space or Enter, or a screen reader's "click"
 void moduleMenu();
 
@@ -1469,8 +2420,31 @@ void activate() {
 	if (it == S.items.end())
 		return;
 	const Item& item = it->second;
+	// A MIDI-CAT is waiting for a module to map whole
+	if (catModuleLearning()) {
+		catMapModule();
+		return;
+	}
+	// µMAP's Map button is waiting for a control
+	if (S.microModule >= 0) {
+		microChooseControl();
+		return;
+	}
+	if (item.kind == KIND_MAP_SLOT) {
+		learnSlot();
+		return;
+	}
+	// A slot of MIDI-Map is waiting for a control
+	if (S.mapSlotModule >= 0) {
+		chooseSlotControl();
+		return;
+	}
 	if (item.kind == KIND_TEXT) {
 		editText();
+		return;
+	}
+	if (item.kind == KIND_CELL) {
+		learnCell();
 		return;
 	}
 	if (item.kind == KIND_MODULE) {
@@ -1495,9 +2469,19 @@ void activate() {
 		enterValue();
 		return;
 	}
+	if (isMicroMapButton(pw)) {
+		microLearn(pw);
+		return;
+	}
 	if (sw->momentary) {
-		// Hold the button down briefly so the module sees the press
-		pq->setValue(pq->getMaxValue());
+		// Press and hold the button briefly, as a mouse click does, so the
+		// module sees the press. Some buttons act in their own drag
+		// handlers, such as Lomas Advanced Sampler's Open folder button,
+		// which opens its file dialog on release, so send the button the
+		// same events as a click instead of only setting its value.
+		event::DragStart e;
+		e.button = GLFW_MOUSE_BUTTON_LEFT;
+		sw->onDragStart(e);
 		S.pendingRelease = S.focusId;
 		S.releaseTime = system::getTime() + 0.05;
 		announce(pq->getLabel() + " pressed");
@@ -2120,6 +3104,13 @@ void toggleCableColours() {
 	announce(speakCableColours ? "Cable colours on." : "Cable colours off.");
 }
 
+// Control+Shift+M, or "Speak control mappings" in the View menu
+void toggleMappings() {
+	speakMappings = !speakMappings;
+	refresh();
+	announce(speakMappings ? "Control mappings on." : "Control mappings off.");
+}
+
 // --- CPU meter ---
 
 // F3: Rack's key for showing each module's CPU use on its panel, which
@@ -2232,7 +3223,9 @@ void undoRedo(bool redo) {
 	if (!subject.empty() && name.find(subject) == std::string::npos)
 		msg += ", " + subject;
 	msg += ".";
-	if (S.focusId == focus) {
+	// Where values go in the description (Linux), the screen reader speaks
+	// the new one itself
+	if (S.focusId == focus && platformReadsTextValue) {
 		std::string value = focusedValue();
 		if (!value.empty() && value != oldValue)
 			msg += " " + value;
@@ -2500,6 +3493,36 @@ void openBrowser() {
 		addModel(all[p.chosen]);
 }
 
+// Rack's own menus, opened out of sight so their items can be listed in
+// ours. Rack's menu widgets stay alive until this is destroyed, so a chosen
+// item can be run exactly as a click would run it.
+struct RackMenus {
+	std::vector<ui::MenuOverlay*> overlays;
+	std::vector<ui::Menu*> childMenus;
+
+	~RackMenus() {
+		for (ui::Menu* m : childMenus)
+			delete m;
+		for (ui::MenuOverlay* o : overlays)
+			o->requestDelete();
+	}
+
+	// Runs make(), which should open a Rack menu (as a click would), and
+	// returns that menu
+	template <typename F>
+	ui::Menu* capture(F make) {
+		size_t before = APP->scene->children.size();
+		make();
+		if (APP->scene->children.size() <= before)
+			return NULL;
+		ui::MenuOverlay* overlay = dynamic_cast<ui::MenuOverlay*>(APP->scene->children.back());
+		if (!overlay)
+			return NULL;
+		overlays.push_back(overlay);
+		return overlay->children.empty() ? NULL : dynamic_cast<ui::Menu*>(overlay->children.front());
+	}
+};
+
 // --- MIDI-Map ---
 //
 // Rack's MIDI-Map module learns a mapping when you click one of its slots,
@@ -2509,41 +3532,20 @@ void openBrowser() {
 // widgets, so a change to MIDI-Map in a later Rack could stop this working;
 // then we say so.
 
-bool isMidiMap(ModuleWidget* mw) {
-	return mw && mw->model && mw->model->plugin && mw->model->plugin->slug == "Core" && mw->model->slug == "MIDI-Map";
-}
-
-// MIDI-Map's slots, in order: the text displays in its scrolling list
-std::vector<app::LedDisplayChoice*> midiMapSlots(ModuleWidget* mw) {
-	std::vector<app::LedDisplayChoice*> out;
-	std::function<void(widget::Widget*)> find = [&](widget::Widget* w) {
-		if (app::LedDisplayChoice* c = dynamic_cast<app::LedDisplayChoice*>(w)) {
-			if (c->getAncestorOfType<ui::ScrollWidget>())
-				out.push_back(c);
-		}
-		for (widget::Widget* child : w->children)
-			find(child);
-	};
-	find(mw);
-	return out;
-}
-
-std::string slotText(app::LedDisplayChoice* c) {
-	// MIDI-Map sets the text each frame
-	c->step();
-	return c->text;
-}
-
-// The first MIDI-Map module in Tab order
+// The first MIDI-Map module in Tab order, or if there is none, the first
+// MIDI-CAT
 ModuleWidget* findMidiMap() {
-	for (ModuleWidget* mw : modulesInOrder())
+	ModuleWidget* cat = NULL;
+	for (ModuleWidget* mw : modulesInOrder()) {
 		if (isMidiMap(mw))
 			return mw;
-	return NULL;
+		if (!cat && isMidiCat(mw))
+			cat = mw;
+	}
+	return cat;
 }
 
-// What a right-click on a slot does: clear its mapping
-void clearMidiMapSlot(app::LedDisplayChoice* c) {
+void rightClick(widget::Widget* w) {
 	widget::EventContext context;
 	widget::Widget::ButtonEvent e;
 	e.context = &context;
@@ -2551,14 +3553,91 @@ void clearMidiMapSlot(app::LedDisplayChoice* c) {
 	e.button = GLFW_MOUSE_BUTTON_RIGHT;
 	e.action = GLFW_PRESS;
 	e.mods = 0;
-	c->onButton(e);
+	w->onButton(e);
+}
+
+// Ends a slot's selection, as clicking a control or elsewhere does. MIDI-CAT
+// takes the control under the mouse pointer before the touched one, so the
+// pointer is ignored for this, or wherever it rests would be mapped. It
+// looks at the touched control only when the pointer is over something, so
+// the pointer is put over the scene, which is no control.
+void deselectSlot() {
+	widget::Widget* hovered = APP->event->hoveredWidget;
+	APP->event->hoveredWidget = APP->scene;
+	APP->event->setSelectedWidget(NULL);
+	APP->event->hoveredWidget = hovered;
+}
+
+// Runs "Unmap" from the menu a right-click on w opens, as PackOne's slots
+// and µMAP's Map button have. Returns false if the menu has none, as for a
+// slot without a control.
+bool unmapFromMenu(widget::Widget* w) {
+	RackMenus rm;
+	ui::Menu* menu = rm.capture([=]() { rightClick(w); });
+	if (!menu)
+		return false;
+	for (widget::Widget* child : menu->children) {
+		ui::MenuItem* mi = dynamic_cast<ui::MenuItem*>(child);
+		if (mi && mi->text == "Unmap") {
+			mi->doAction();
+			return true;
+		}
+	}
+	return false;
+}
+
+// Clears a slot's mapping. On MIDI-Map a right-click does it; on PackOne's
+// modules it opens the slot's menu, whose Unmap does it. Returns false if
+// that menu offers no Unmap, which it does only for a slot with a control.
+bool clearMidiMapSlot(app::LedDisplayChoice* c) {
+	int index = -1;
+	if (!slotMidiCat(c, &index)) {
+		rightClick(c);
+		return true;
+	}
+	return unmapFromMenu(c);
 }
 
 // Stops any slot of this MIDI-Map learning, as clicking elsewhere does
 void stopMidiMapLearning(const std::vector<app::LedDisplayChoice*>& slots) {
-	for (app::LedDisplayChoice* c : slots)
+	for (app::LedDisplayChoice* c : slots) {
+		c->step();
 		if (APP->event->getSelectedWidget() == c)
-			APP->event->setSelectedWidget(NULL);
+			deselectSlot();
+	}
+}
+
+// What a slot was mapped to once learning ends: "controller CC 7" or "note
+// C 4", or "" if it learned no MIDI
+// For CV-MAP and CV-PAM, which have no MIDI: the slot and where its CV
+// comes from or goes, "Slot 3, input 1 channel 3"
+std::string slotMidiName(app::LedDisplayChoice* c) {
+	bool cat = false;
+	CatSlot s = catSlotFor(c, &cat);
+	int index = -1;
+	ModuleWidget* pm = slotMidiCat(c, &index);
+	if (pm && isCvMapper(pm))
+		return s.moduleId < 0 ? "" : slotLabel(index) + ", " + cvRoute(pm, index, s);
+	if (cat) {
+		if (s.moduleId < 0)
+			return "";
+		return s.cc >= 0 && s.note < 0 ? "controller " + catMidiText(s) : catMidiText(s);
+	}
+	std::string t = slotText(c);
+	if (t.compare(0, 2, "CC") != 0)
+		return "";
+	return string::f("controller CC %d", std::atoi(t.c_str() + 2));
+}
+
+// "move a controller", or for MIDI-CAT, which learns notes too, "move a
+// controller or press a key or pad", or "" for CV-MAP and CV-PAM, which
+// learn no MIDI
+std::string slotMidiAction(app::LedDisplayChoice* c) {
+	int index;
+	ModuleWidget* pm = slotMidiCat(c, &index);
+	if (pm && isCvMapper(pm))
+		return "";
+	return pm ? "move a controller or press a key or pad" : "move a controller";
 }
 
 // "Map to MIDI controller" in a control's menu
@@ -2576,11 +3655,11 @@ void mapToMidi() {
 	}
 	std::vector<app::LedDisplayChoice*> slots = midiMapSlots(mm);
 	int slot = -1;
-	for (int i = 0; i < (int) slots.size(); i++) {
+	int count = slotCount(slots);
+	for (int i = 0; i < count; i++) {
 		if (!slots[i]->visible)
 			continue;
-		std::string t = slotText(slots[i]);
-		if (t == "Unmapped" || t == "Mapping...") {
+		if (slotIsEmpty(slots[i])) {
 			slot = i;
 			break;
 		}
@@ -2593,26 +3672,37 @@ void mapToMidi() {
 	// Click the slot, then the control, as the mouse would
 	APP->event->setSelectedWidget(slots[slot]);
 	APP->scene->rack->setTouchedParam(pw);
-	APP->event->setSelectedWidget(NULL);
+	deselectSlot();
 	S.midiMapModule = mm->module->id;
 	S.midiMapSlot = slot;
 	S.midiMapWhat = what;
-	announce("Mapping " + what + ". Move a knob or slider on your MIDI controller now, or press Escape to cancel.");
+	S.midiMapWasEmpty = true;
+	if (isMidiCat(mm))
+		announce("Mapping " + what + " with " + moduleName(mm) + ". Move a knob or slider, or press a key or pad, on your MIDI controller now, or press Escape to cancel.");
+	else
+		announce("Mapping " + what + ". Move a knob or slider on your MIDI controller now, or press Escape to cancel.");
 }
 
 // Escape while waiting: clear the half-made mapping
 void cancelMidiMap() {
-	ModuleWidget* mm = APP->scene->rack->getModule(S.midiMapModule);
-	if (mm) {
-		std::vector<app::LedDisplayChoice*> slots = midiMapSlots(mm);
-		if (S.midiMapSlot >= 0 && S.midiMapSlot < (int) slots.size()) {
-			clearMidiMapSlot(slots[S.midiMapSlot]);
-			stopMidiMapLearning(slots);
-		}
-	}
+	std::vector<app::LedDisplayChoice*> slots;
+	int index = S.midiMapSlot;
+	app::LedDisplayChoice* c = slotFor(S.midiMapModule, index, &slots);
 	S.midiMapModule = -1;
 	S.midiMapSlot = -1;
-	announce("Mapping cancelled.");
+	if (!c) {
+		announce("Mapping cancelled.");
+		return;
+	}
+	// A slot that had a mapping keeps what it has now, as Rack has no undo
+	// for learning
+	if (S.midiMapWasEmpty)
+		clearMidiMapSlot(c);
+	stopMidiMapLearning(slots);
+	if (S.midiMapWasEmpty)
+		announce("Mapping cancelled.");
+	else
+		announce("Learning stopped. " + slotLabel(index) + ", " + slotValue(c));
 }
 
 // From poll(): has the controller been moved yet?
@@ -2626,16 +3716,338 @@ void checkMidiMap() {
 		announce("Mapping cancelled, because the MIDI-Map module was removed.");
 		return;
 	}
-	std::string t = slotText(slots[S.midiMapSlot]);
-	if (t.compare(0, 2, "CC") != 0)
+	app::LedDisplayChoice* c = slots[S.midiMapSlot];
+	int index = S.midiMapSlot;
+	// Rack learns until it has both the control and the controller
+	if (slotLearning(c))
 		return;
-	// MIDI-Map moves on to learn its next slot; stop that, as clicking
-	// elsewhere would
-	stopMidiMapLearning(slots);
-	int cc = std::atoi(t.c_str() + 2);
 	S.midiMapModule = -1;
 	S.midiMapSlot = -1;
-	announce(S.midiMapWhat + string::f(" is now mapped to controller CC %d.", cc));
+	std::string midi = slotMidiName(c);
+	if (midi.empty()) {
+		// Learning was stopped some other way, such as a mouse click
+		announce("Mapping stopped. " + slotLabel(index) + ", " + slotValue(c));
+		return;
+	}
+	// MIDI-Map moves on to learn its next slot; stop that, as clicking
+	// elsewhere would. A controller still moving may have given that slot
+	// a CC already, with no control: clear it, so no half mapping is left.
+	// (MIDI-CAT moves on only to a slot that already has half a mapping.)
+	app::LedDisplayChoice* next = NULL;
+	for (int i = 0; i < (int) slots.size(); i++)
+		if (i != index && slotLearning(slots[i]))
+			next = slots[i];
+	stopMidiMapLearning(slots);
+	if (next && isMidiMap(mm)) {
+		std::string nt = slotText(next);
+		size_t colon = nt.find(':');
+		if (nt.compare(0, 2, "CC") == 0 && colon != std::string::npos && nt.find_first_not_of(' ', colon + 1) == std::string::npos)
+			clearMidiMapSlot(next);
+	}
+	announce(S.midiMapWhat + " is now mapped to " + midi + ".");
+}
+
+// Enter on a slot: learn, as clicking it does. Enter on it while it learns:
+// stop, as clicking elsewhere does.
+void learnSlot() {
+	auto it = S.items.find(S.focusId);
+	if (it == S.items.end() || it->second.kind != KIND_MAP_SLOT)
+		return;
+	int64_t mid = it->second.moduleId;
+	int index = it->second.index;
+	std::vector<app::LedDisplayChoice*> slots;
+	app::LedDisplayChoice* c = slotFor(mid, index, &slots);
+	if (!c) {
+		announce("This slot no longer exists.");
+		return;
+	}
+	if (slotLearning(c)) {
+		stopMidiMapLearning(slots);
+		if (S.mapSlotModule == mid)
+			S.mapSlotModule = -1;
+		if (S.midiMapModule == mid)
+			S.midiMapModule = -1;
+		announce(slotLabel(index) + ", " + slotValue(c));
+		return;
+	}
+	if (S.mapSlotModule >= 0 || S.midiMapModule >= 0 || S.microModule >= 0) {
+		announce("Another mapping is being learned. Press Escape to cancel it first.");
+		return;
+	}
+	APP->event->setSelectedWidget(c);
+	S.mapSlotModule = mid;
+	S.mapSlotIndex = index;
+	S.mapSlotWasEmpty = slotIsEmpty(c);
+	std::string action = slotMidiAction(c);
+	if (action.empty())
+		announce(slotLabel(index) + " learning. Move to a knob, switch or button and press Enter on it. Escape cancels.");
+	else
+		announce(slotLabel(index) + " learning. Move to a knob, switch or button and press Enter on it, then " + action + " on your MIDI device. Escape cancels.");
+}
+
+// Enter on a control while a slot learns: touch it, then deselect the slot,
+// as clicking the control does. Then wait for the controller, as Map to
+// MIDI controller does.
+void chooseSlotControl() {
+	std::vector<app::LedDisplayChoice*> slots;
+	int index = S.mapSlotIndex;
+	app::LedDisplayChoice* c = slotFor(S.mapSlotModule, index, &slots);
+	if (!c) {
+		S.mapSlotModule = -1;
+		announce("Mapping cancelled, because the MIDI-Map module was removed.");
+		return;
+	}
+	auto it = S.items.find(S.focusId);
+	app::ParamWidget* pw = NULL;
+	engine::ParamQuantity* pq = it == S.items.end() ? NULL : paramFor(it->second, &pw);
+	if (!pq || !pw) {
+		announce(slotLabel(index) + " is waiting for a knob, switch or button. Move to one and press Enter on it, or press Escape to cancel.");
+		return;
+	}
+	std::string what = moduleName(pw->getAncestorOfType<ModuleWidget>()) + " " + pq->getLabel();
+	int64_t mid = S.mapSlotModule;
+	bool wasEmpty = S.mapSlotWasEmpty;
+	S.mapSlotModule = -1;
+	S.mapSlotIndex = -1;
+	// Selecting the slot clears the touched control, so select it first
+	if (APP->event->getSelectedWidget() != c)
+		APP->event->setSelectedWidget(c);
+	APP->scene->rack->setTouchedParam(pw);
+	deselectSlot();
+	S.midiMapModule = mid;
+	S.midiMapSlot = index;
+	S.midiMapWhat = what;
+	S.midiMapWasEmpty = wasEmpty;
+	if (!slotLearning(c)) {
+		// The controller was moved first, so the mapping is made
+		checkMidiMap();
+		return;
+	}
+	std::string action = slotMidiAction(c);
+	if (action.empty())
+		announce(slotLabel(index) + ", " + what + ". Press Escape to cancel.");
+	else if (action != "move a controller")
+		announce(slotLabel(index) + ", " + what + ". Move a knob or slider, or press a key or pad, on your MIDI controller now, or press Escape to cancel.");
+	else
+		announce(slotLabel(index) + ", " + what + ". Move a knob or slider on your MIDI controller now, or press Escape to cancel.");
+}
+
+// Escape while a slot waits for a control
+void cancelSlotLearning() {
+	std::vector<app::LedDisplayChoice*> slots;
+	int index = S.mapSlotIndex;
+	app::LedDisplayChoice* c = slotFor(S.mapSlotModule, index, &slots);
+	bool wasEmpty = S.mapSlotWasEmpty;
+	S.mapSlotModule = -1;
+	S.mapSlotIndex = -1;
+	if (!c) {
+		announce("Learning cancelled.");
+		return;
+	}
+	// A controller moved already has been learned; an empty slot is
+	// emptied again
+	if (wasEmpty)
+		clearMidiMapSlot(c);
+	stopMidiMapLearning(slots);
+	if (wasEmpty)
+		announce("Learning cancelled.");
+	else
+		announce("Learning cancelled. " + slotLabel(index) + ", " + slotValue(c));
+}
+
+// Each poll: a slot waiting for a control stops if the mouse clicked
+// elsewhere, or the module was removed
+void checkSlotLearning() {
+	if (S.mapSlotModule < 0)
+		return;
+	int index = S.mapSlotIndex;
+	app::LedDisplayChoice* c = slotFor(S.mapSlotModule, index);
+	if (!c) {
+		S.mapSlotModule = -1;
+		announce("Learning cancelled, because the MIDI-Map module was removed.");
+		return;
+	}
+	if (slotLearning(c))
+		return;
+	S.mapSlotModule = -1;
+	S.mapSlotIndex = -1;
+	announce(slotLabel(index) + ", " + slotValue(c) + ".");
+}
+
+// Delete on a slot: clear it, as a right-click does
+void unmapSlot(const Item& item) {
+	std::vector<app::LedDisplayChoice*> slots;
+	app::LedDisplayChoice* c = slotFor(item.moduleId, item.index, &slots);
+	if (!c) {
+		announce("This slot no longer exists.");
+		return;
+	}
+	if (slotIsEmpty(c)) {
+		announce(slotLabel(item.index) + " is already unmapped.");
+		return;
+	}
+	if (!clearMidiMapSlot(c)) {
+		// MIDI-CAT unmaps only a slot with a control
+		announce(slotLabel(item.index) + " has no control, and MIDI-CAT can only unmap a slot that has one. Give it a control, or leave it: MIDI-CAT ignores a slot without one.");
+		return;
+	}
+	stopMidiMapLearning(slots);
+	if (S.mapSlotModule == item.moduleId)
+		S.mapSlotModule = -1;
+	if (S.midiMapModule == item.moduleId)
+		S.midiMapModule = -1;
+	announce(slotLabel(item.index) + " unmapped.");
+}
+
+// --- MIDI-CAT mapping a whole module ---
+//
+// MIDI-CAT's "Map module (select)" items, and its MEM expander's "Apply
+// mapping", select the MIDI-CAT module and wait for a click on another
+// module. When the selection ends, MIDI-CAT maps the module the mouse was
+// dragging. Enter on any item of a module does the same: that module
+// stands in as the dragged one while the selection ends.
+
+// The MIDI-CAT waiting for a module, or NULL
+ModuleWidget* catModuleLearning() {
+	ModuleWidget* mw = dynamic_cast<ModuleWidget*>(APP->event->getSelectedWidget());
+	return isMidiCat(mw) ? mw : NULL;
+}
+
+// Each poll: say when a MIDI-CAT starts waiting for a module, or stops for
+// another reason, such as a mouse click
+void checkCatModuleLearning() {
+	ModuleWidget* cat = catModuleLearning();
+	int64_t id = cat ? cat->module->id : -1;
+	if (id == S.catLearnModule)
+		return;
+	int64_t was = S.catLearnModule;
+	S.catLearnModule = id;
+	if (cat)
+		announce(moduleName(cat) + " is waiting for a module to map. Move to any control or port of that module and press Enter, or press Escape to cancel.");
+	else if (was >= 0)
+		announce("Module mapping ended.");
+}
+
+// Enter on an item while a MIDI-CAT waits for a module: map that module
+void catMapModule() {
+	ModuleWidget* cat = catModuleLearning();
+	auto it = S.items.find(S.focusId);
+	ModuleWidget* target = (cat && it != S.items.end()) ? APP->scene->rack->getModule(it->second.moduleId) : NULL;
+	if (!target || !target->module)
+		return;
+	if (target == cat) {
+		announce("Move to a module other than " + moduleName(cat) + " and press Enter, or press Escape to cancel.");
+		return;
+	}
+	widget::Widget* dragged = APP->event->draggedWidget;
+	APP->event->draggedWidget = target;
+	APP->event->setSelectedWidget(NULL);
+	APP->event->draggedWidget = dragged;
+	S.catLearnModule = -1;
+	int count = 0;
+	for (const CatSlot& s : midiCatData(cat))
+		if (s.moduleId == target->module->id)
+			count++;
+	if (count == 0)
+		announce("Nothing was mapped from " + moduleName(target) + ". For Apply mapping, the MEM expander may have no mapping stored for this module.");
+	else if (count == 1)
+		announce(moduleName(target) + " mapped to " + moduleName(cat) + ": 1 control, in slot 1.");
+	else
+		announce(moduleName(target) + " mapped to " + moduleName(cat) + string::f(": %d controls, in slots 1 to %d.", count, count));
+}
+
+// Escape while a MIDI-CAT waits for a module
+void cancelCatModuleLearning() {
+	ModuleWidget* cat = catModuleLearning();
+	if (!cat)
+		return;
+	widget::Widget* dragged = APP->event->draggedWidget;
+	APP->event->draggedWidget = NULL;
+	APP->event->setSelectedWidget(NULL);
+	APP->event->draggedWidget = dragged;
+	S.catLearnModule = -1;
+	announce("Module mapping cancelled.");
+}
+
+// --- µMAP ---
+
+// µMAP's Map button, or NULL if the module has gone
+app::ParamWidget* microButton(int64_t moduleId) {
+	ModuleWidget* mw = APP->scene->rack->getModule(moduleId);
+	return isMicroMap(mw) ? mw->getParam(0) : NULL;
+}
+
+// Enter on µMAP's Map button: learn, as clicking it does; Enter again stops
+void microLearn(app::ParamWidget* pw) {
+	ModuleWidget* mw = pw->getAncestorOfType<ModuleWidget>();
+	if (APP->event->getSelectedWidget() == pw) {
+		deselectSlot();
+		S.microModule = -1;
+		announce("Learning stopped. Map, " + microValue(pw));
+		return;
+	}
+	if (S.mapSlotModule >= 0 || S.midiMapModule >= 0 || S.microModule >= 0) {
+		announce("Another mapping is being learned. Press Escape to cancel it first.");
+		return;
+	}
+	APP->event->setSelectedWidget(pw);
+	S.microModule = mw->module->id;
+	announce(moduleName(mw) + " learning. Move to a knob, switch or button of another module and press Enter on it. Escape cancels.");
+}
+
+// Enter on a control while µMAP learns: put the pointer over it while the
+// Map button's selection ends, as a click on the control would
+void microChooseControl() {
+	app::ParamWidget* button = microButton(S.microModule);
+	if (!button) {
+		S.microModule = -1;
+		announce("Learning cancelled, because the module was removed.");
+		return;
+	}
+	auto it = S.items.find(S.focusId);
+	app::ParamWidget* pw = NULL;
+	engine::ParamQuantity* pq = it == S.items.end() ? NULL : paramFor(it->second, &pw);
+	ModuleWidget* mw = button->getAncestorOfType<ModuleWidget>();
+	if (pw == button) {
+		microLearn(button);
+		return;
+	}
+	if (!pq || !pw || pq->module == mw->module) {
+		announce(moduleName(mw) + " is waiting for a knob, switch or button of another module. Move to one and press Enter on it, or press Escape to cancel.");
+		return;
+	}
+	std::string what = moduleName(pw->getAncestorOfType<ModuleWidget>()) + " " + pq->getLabel();
+	S.microModule = -1;
+	widget::Widget* hovered = APP->event->hoveredWidget;
+	APP->event->hoveredWidget = pw;
+	APP->event->setSelectedWidget(NULL);
+	APP->event->hoveredWidget = hovered;
+	std::vector<CatSlot> data = midiCatData(mw);
+	if (!data.empty() && data[0].moduleId == pq->module->id && data[0].paramId == pq->paramId)
+		announce(what + " is now mapped to " + moduleName(mw) + ".");
+	else
+		announce("Mapping " + what + " did not work. " + moduleName(mw) + ", " + microValue(button));
+}
+
+// Escape while µMAP learns
+void cancelMicroLearning() {
+	app::ParamWidget* button = microButton(S.microModule);
+	S.microModule = -1;
+	if (button && APP->event->getSelectedWidget() == button)
+		deselectSlot();
+	announce("Learning cancelled.");
+}
+
+// Each poll: µMAP stops learning if its button loses the selection another
+// way, such as a mouse click
+void checkMicroLearning() {
+	if (S.microModule < 0)
+		return;
+	app::ParamWidget* button = microButton(S.microModule);
+	if (button && APP->event->getSelectedWidget() == button)
+		return;
+	S.microModule = -1;
+	announce(button ? "Learning stopped. Map, " + microValue(button) : "Learning cancelled, because the module was removed.");
 }
 
 // --- Menus ---
@@ -2667,36 +4079,6 @@ MenuSpec menuLabel(const std::string& text) {
 	e.disabled = true;
 	return e;
 }
-
-// Rack's own menus, opened out of sight so their items can be listed in
-// ours. Rack's menu widgets stay alive until this is destroyed, so a chosen
-// item can be run exactly as a click would run it.
-struct RackMenus {
-	std::vector<ui::MenuOverlay*> overlays;
-	std::vector<ui::Menu*> childMenus;
-
-	~RackMenus() {
-		for (ui::Menu* m : childMenus)
-			delete m;
-		for (ui::MenuOverlay* o : overlays)
-			o->requestDelete();
-	}
-
-	// Runs make(), which should open a Rack menu (as a click would), and
-	// returns that menu
-	template <typename F>
-	ui::Menu* capture(F make) {
-		size_t before = APP->scene->children.size();
-		make();
-		if (APP->scene->children.size() <= before)
-			return NULL;
-		ui::MenuOverlay* overlay = dynamic_cast<ui::MenuOverlay*>(APP->scene->children.back());
-		if (!overlay)
-			return NULL;
-		overlays.push_back(overlay);
-		return overlay->children.empty() ? NULL : dynamic_cast<ui::Menu*>(overlay->children.front());
-	}
-};
 
 std::string removeAll(std::string s, const std::string& what) {
 	size_t pos;
@@ -2768,11 +4150,57 @@ void runRackItem(ui::MenuItem* mi, int source) {
 			}
 		}
 	}
+	// The Library menu's "Log in": speak Rack's reply as it arrives, and
+	// forget the password, as Rack does when its menu closes
+	bool logIn = source == FROM_RACK && mi->text == string::translate("MenuBar.library.login");
 	mi->doAction();
+	if (logIn) {
+		S.libraryPassword.clear();
+		S.watchingLogin = true;
+		S.lastLoginStatus.clear();
+		S.loginWatchEnd = system::getTime() + 60.0;
+	}
 	refresh();
 }
 
 void convertMenu(std::vector<MenuSpec>& out, ui::Menu* menu, RackMenus& rm, int depth, int forModule);
+
+// Where the text of one of the Library menu's sign-in boxes is kept between
+// menus, or NULL for any other text box. The boxes are known by their
+// placeholder text.
+std::string* libraryFieldStore(ui::TextField* field) {
+	if (field->placeholder == string::translate("MenuBar.library.email"))
+		return &S.libraryEmail;
+	if (field->password && field->placeholder == string::translate("MenuBar.library.password"))
+		return &S.libraryPassword;
+	return NULL;
+}
+
+// Speaks Rack's sign-in status as it changes, as Rack shows it beside
+// "Log in", and says when signing in has worked. Rack signs in on another
+// thread, so this is checked on each poll.
+void watchLogin(double now) {
+	if (!S.watchingLogin)
+		return;
+	if (library::isLoggedIn()) {
+		S.watchingLogin = false;
+		announce("Logged in to the VCV Library");
+		return;
+	}
+	std::string status = library::loginStatus;
+	if (status != S.lastLoginStatus) {
+		S.lastLoginStatus = status;
+		if (!status.empty())
+			announce(status);
+		// Anything but "Logging in" means it is over, and has failed
+		if (!status.empty() && status != string::translate("library.loggingIn")) {
+			S.watchingLogin = false;
+			return;
+		}
+	}
+	if (now > S.loginWatchEnd)
+		S.watchingLogin = false;
+}
 
 // Converts one entry of a Rack menu
 void convertEntry(std::vector<MenuSpec>& out, widget::Widget* w, RackMenus& rm, int depth, int forModule) {
@@ -2831,11 +4259,19 @@ void convertEntry(std::vector<MenuSpec>& out, widget::Widget* w, RackMenus& rm, 
 	}
 	else if (ui::TextField* field = dynamic_cast<ui::TextField*>(w)) {
 		// A text box in a menu, such as the Library's sign-in boxes
+		std::string* kept = libraryFieldStore(field);
+		if (kept)
+			field->text = *kept;
 		std::string label = textFieldLabel(field);
 		std::string text = label;
 		if (!field->password && !field->text.empty())
 			text += ": " + field->text;
-		out.push_back(menuItem("Edit " + text + "...", "", [field, label]() { editTextField(field, label, false); }));
+		else if (field->password && !field->text.empty())
+			text += ", entered";
+		out.push_back(menuItem("Edit " + text + "...", "", [field, label, kept]() {
+			if (editTextField(field, label, false) && kept)
+				*kept = field->text;
+		}));
 	}
 }
 
@@ -2952,7 +4388,7 @@ void appendMidiMapEntries(std::vector<MenuSpec>& out, ModuleWidget* mw) {
 	}
 	out.push_back(menuSeparator());
 	if (items.empty()) {
-		out.push_back(menuLabel("No mappings yet. Use Map to MIDI controller in a control's menu."));
+		out.push_back(menuLabel("No mappings yet. Press Enter on a slot, or use Map to MIDI controller in a control's menu."));
 		return;
 	}
 	out.push_back(menuLabel(items.size() == 1 ? "1 mapping:" : string::f("%d mappings:", (int) items.size())));
@@ -3045,13 +4481,16 @@ void moduleMenu() {
 	showMenu(m);
 }
 
-// F10: Rack's menu bar (File, Edit, View, Engine, Library, Help) as one menu
-// with a submenu for each. Each of Rack's menu buttons builds its menu when
-// clicked, so we click them, out of sight, and convert the results.
-void mainMenu() {
-	RackMenus rm;
-	std::vector<MenuSpec> m;
-	const char* names[] = {"MenuBar.file", "MenuBar.edit", "MenuBar.view", "MenuBar.engine", "MenuBar.library", "MenuBar.help"};
+const char* const MENU_BAR_NAMES[] = {"MenuBar.file", "MenuBar.edit", "MenuBar.view", "MenuBar.engine", "MenuBar.library", "MenuBar.help"};
+const int MENU_BAR_COUNT = 6;
+
+// One of Rack's menu bar menus (File, Edit, View, Engine, Library, Help),
+// as a submenu. Each of Rack's menu buttons builds its menu when clicked,
+// so we click it, out of sight, and convert the result. Returns false if
+// the button or its menu wasn't found.
+bool rackMenuBarSubmenu(int index, RackMenus& rm, MenuSpec& sub) {
+	const char* name = MENU_BAR_NAMES[index];
+	std::string text = string::translate(name);
 	std::vector<ui::Button*> buttons;
 	std::function<void(widget::Widget*)> find = [&](widget::Widget* w) {
 		if (ui::Button* b = dynamic_cast<ui::Button*>(w))
@@ -3060,40 +4499,70 @@ void mainMenu() {
 			find(c);
 	};
 	find(APP->scene->menuBar);
-	for (const char* name : names) {
-		std::string text = string::translate(name);
-		for (ui::Button* b : buttons) {
-			if (b->text != text)
-				continue;
-			ui::Menu* menu = rm.capture([=]() {
-				widget::EventContext context;
-				widget::Widget::ActionEvent e;
-				e.context = &context;
-				b->onAction(e);
-			});
-			if (!menu)
-				break;
-			MenuSpec sub;
-			sub.kind = MenuSpec::SUBMENU;
-			sub.text = text;
-			sub.mnemonic = true;
-			convertMenu(sub.children, menu, rm, 0, false);
-			// Rack Access's own view option
-			if (std::string(name) == "MenuBar.view") {
-				sub.children.push_back(menuSeparator());
-				MenuSpec e = menuItem("Speak cable colours", ctrlKey("Shift+C"), []() { toggleCableColours(); });
-				e.checked = speakCableColours;
-				sub.children.push_back(e);
-			}
-			m.push_back(sub);
-			break;
+	for (ui::Button* b : buttons) {
+		if (b->text != text)
+			continue;
+		ui::Menu* menu = rm.capture([=]() {
+			widget::EventContext context;
+			widget::Widget::ActionEvent e;
+			e.context = &context;
+			b->onAction(e);
+		});
+		if (!menu)
+			return false;
+		sub = MenuSpec();
+		sub.kind = MenuSpec::SUBMENU;
+		sub.text = text;
+		sub.mnemonic = true;
+		convertMenu(sub.children, menu, rm, 0, false);
+		// Rack Access's own view option
+		if (index == 2) {
+			sub.children.push_back(menuSeparator());
+			MenuSpec e = menuItem("Speak cable colours", ctrlKey("Shift+C"), []() { toggleCableColours(); });
+			e.checked = speakCableColours;
+			sub.children.push_back(e);
+			MenuSpec m = menuItem("Speak control mappings", ctrlKey("Shift+M"), []() { toggleMappings(); });
+			m.checked = speakMappings;
+			sub.children.push_back(m);
 		}
+		return true;
+	}
+	return false;
+}
+
+// F10: Rack's menu bar as one menu with a submenu for each
+void mainMenu() {
+	RackMenus rm;
+	std::vector<MenuSpec> m;
+	for (int i = 0; i < MENU_BAR_COUNT; i++) {
+		MenuSpec sub;
+		if (rackMenuBarSubmenu(i, rm, sub))
+			m.push_back(sub);
 	}
 	if (m.empty()) {
 		announce("Could not find Rack's menus.");
 		return;
 	}
 	showMenu(m);
+}
+
+std::vector<std::string> rackMenuBarTitles() {
+	std::vector<std::string> titles;
+	for (int i = 0; i < MENU_BAR_COUNT; i++)
+		titles.push_back(string::translate(MENU_BAR_NAMES[i]));
+	return titles;
+}
+
+bool rackMenuBarMenu(int index, std::vector<MenuSpec>& entries, std::shared_ptr<void>& keep) {
+	if (index < 0 || index >= MENU_BAR_COUNT || !isAttached())
+		return false;
+	std::shared_ptr<RackMenus> rm = std::make_shared<RackMenus>();
+	MenuSpec sub;
+	if (!rackMenuBarSubmenu(index, *rm, sub))
+		return false;
+	entries = std::move(sub.children);
+	keep = rm;
+	return true;
 }
 
 void portMenu(PortWidget* pw) {
@@ -3126,7 +4595,7 @@ void portMenu(PortWidget* pw) {
 		if (!cw->cable || !other)
 			continue;
 		cableIds.push_back(cw->cable->id);
-		names.push_back(portName(other));
+		names.push_back(portName(other) + cableColourSuffix(cw->color));
 	}
 	if (!cableIds.empty()) {
 		m.push_back(menuSeparator());
@@ -3237,14 +4706,14 @@ void portMenu(PortWidget* pw) {
 		for (size_t i = 0; i < cableIds.size(); i++) {
 			int64_t id = cableIds[i];
 			std::string name = names[i];
-			MenuSpec del = menuItem("Delete cable to " + name, "", [id, name]() {
+			MenuSpec del = menuItem("Delete cable to " + name, "", [id, name, pw]() {
 				CableWidget* cw = APP->scene->rack->getCable(id);
 				if (!cw) {
 					announce("That cable no longer exists.");
 					return;
 				}
 				removeCable(cw);
-				announce("Disconnected from " + name + ".");
+				announce(portName(pw) + " disconnected from " + name + ".");
 			});
 			del.runBeforeClose = true;
 			m.push_back(del);
@@ -3312,6 +4781,14 @@ void paramMenu(engine::ParamQuantity* pq, app::ParamWidget* pw) {
 	if (sw && sw->momentary) {
 		m.push_back(menuItem("Press", "Space", []() { activate(); }));
 	}
+	else if (isLatch(pw)) {
+		bool pressed = pq->getValue() > pq->getMinValue();
+		MenuSpec press = menuItem(pressed ? "Release" : "Press", "Space", []() { activate(); });
+		press.runBeforeClose = true;
+		m.push_back(press);
+		if (pq->resetEnabled && pq->getDefaultValue() != pq->getValue())
+			m.push_back(menuItem(std::string("Reset to default, ") + (pq->getDefaultValue() > pq->getMinValue() ? "pressed" : "not pressed"), "Delete", []() { resetFocused(); }));
+	}
 	else {
 		m.push_back(menuItem("Type a value...", "F2", []() { enterValue(); }));
 		if (pq->resetEnabled && pq->isBounded())
@@ -3335,6 +4812,50 @@ void contextMenu() {
 	}
 	if (PortWidget* port = portFor(it->second)) {
 		portMenu(port);
+		return;
+	}
+	if (it->second.kind == KIND_CELL) {
+		std::vector<MenuSpec> m;
+		m.push_back(menuItem("Learn", "Enter", []() { learnCell(); }));
+		RackMenus rm;
+		appendModuleSubmenu(m, rm);
+		showMenu(m);
+		return;
+	}
+	if (it->second.kind == KIND_MAP_SLOT) {
+		std::vector<MenuSpec> m;
+		m.push_back(menuItem("Learn", "Enter", []() { learnSlot(); }));
+		Item item = it->second;
+		MenuSpec u = menuItem("Unmap", "Delete", [item]() { unmapSlot(item); });
+		u.runBeforeClose = true;
+		m.push_back(u);
+		RackMenus rm;
+		// MIDI-CAT's own menu for the slot, opened by a right-click: its
+		// CC and note modes, label and more. Its Unmap is ours above.
+		app::LedDisplayChoice* c = slotFor(item.moduleId, item.index);
+		int catIndex;
+		if (c && slotMidiCat(c, &catIndex)) {
+			if (ui::Menu* menu = rm.capture([=]() { rightClick(c); })) {
+				std::vector<MenuSpec> cat;
+				convertMenu(cat, menu, rm, 0, FROM_RACK);
+				std::vector<MenuSpec> kept;
+				for (MenuSpec& e : cat) {
+					if (e.kind == MenuSpec::ITEM && e.text == "Unmap")
+						continue;
+					if (e.kind == MenuSpec::SEPARATOR && (kept.empty() || kept.back().kind == MenuSpec::SEPARATOR))
+						continue;
+					kept.push_back(e);
+				}
+				while (!kept.empty() && kept.back().kind == MenuSpec::SEPARATOR)
+					kept.pop_back();
+				if (!kept.empty()) {
+					m.push_back(menuSeparator());
+					m.insert(m.end(), kept.begin(), kept.end());
+				}
+			}
+		}
+		appendModuleSubmenu(m, rm);
+		showMenu(m);
 		return;
 	}
 	if (it->second.kind == KIND_TEXT) {
@@ -3409,6 +4930,10 @@ bool onKey(int key, int mods) {
 		toggleCableColours();
 		return true;
 	}
+	if (ctrl && shift && key == GLFW_KEY_M) {
+		toggleMappings();
+		return true;
+	}
 	if (ctrl && key == GLFW_KEY_Z) {
 		undoRedo(shift);
 		return true;
@@ -3462,6 +4987,24 @@ bool onKey(int key, int mods) {
 		if (!onItem)
 			return false;
 		contextMenu();
+		return true;
+	}
+	// Control+M: the focused item's menu, as Shift+F10, on every system.
+	// On a Mac it is the Control key itself, not Command (Command+M
+	// minimises the window), and stands in for the Applications key.
+	if (key == GLFW_KEY_M && (mods & (GLFW_MOD_CONTROL | GLFW_MOD_SHIFT | GLFW_MOD_SUPER)) == GLFW_MOD_CONTROL) {
+		if (!onItem)
+			return false;
+		contextMenu();
+		return true;
+	}
+	// Control+Enter on a Mac, the Control key itself: the module's menu, as
+	// Command+Enter, so the same keys work as on Windows and Linux (where
+	// Control is Rack's command key, and the module keys below take it)
+	if (enter && (mods & (GLFW_MOD_CONTROL | GLFW_MOD_SHIFT | GLFW_MOD_SUPER)) == GLFW_MOD_CONTROL && !ctrl) {
+		if (!onItem)
+			return false;
+		moduleMenu();
 		return true;
 	}
 	// Rack's module keys, but on the focused module rather than the one
@@ -3530,7 +5073,12 @@ bool onKey(int key, int mods) {
 	case GLFW_KEY_F2:
 		if (anyCtrl || shift || !onItem)
 			return false;
-		enterValue();
+		if (S.items[S.focusId].kind == KIND_CELL)
+			learnCell();
+		else if (S.items[S.focusId].kind == KIND_MAP_SLOT)
+			learnSlot();
+		else
+			enterValue();
 		return true;
 	case GLFW_KEY_DELETE:
 	case GLFW_KEY_BACKSPACE:
@@ -3543,6 +5091,22 @@ bool onKey(int key, int mods) {
 	case GLFW_KEY_ESCAPE:
 		if (anyCtrl || shift)
 			return false;
+		if (catModuleLearning()) {
+			cancelCatModuleLearning();
+			return true;
+		}
+		if (S.microModule >= 0) {
+			cancelMicroLearning();
+			return true;
+		}
+		if (S.learnModule >= 0) {
+			cancelCellLearning();
+			return true;
+		}
+		if (S.mapSlotModule >= 0) {
+			cancelSlotLearning();
+			return true;
+		}
 		if (S.midiMapModule >= 0) {
 			cancelMidiMap();
 			return true;
@@ -3553,6 +5117,16 @@ bool onKey(int key, int mods) {
 		return true;
 	}
 	return false;
+}
+
+void focusReturned() {
+	if (!S.attached || platformReadsGroupNames())
+		return;
+	runGuarded("focus returning", []() {
+		if (S.items.count(S.focusId))
+			S.moduleNameOn = S.focusId;
+		refresh();
+	});
 }
 
 bool handleKey(int key, int mods) {
@@ -3703,6 +5277,28 @@ accesskit_node_id itemForWidget(widget::Widget* w) {
 			}
 		}
 	}
+	if (!found) {
+		std::vector<app::LedDisplayChoice*> cells = gridCells(mw);
+		for (size_t i = 0; i < cells.size() && !found; i++) {
+			for (widget::Widget* a = w; a && a != mw; a = a->parent) {
+				if (a == cells[i]) {
+					item = {KIND_CELL, mw->module->id, (int) i};
+					found = true;
+				}
+			}
+		}
+	}
+	if (!found && isMapper(mw)) {
+		std::vector<app::LedDisplayChoice*> slots = midiMapSlots(mw);
+		for (size_t i = 0; i < slots.size() && !found; i++) {
+			for (widget::Widget* a = w; a && a != mw; a = a->parent) {
+				if (a == slots[i]) {
+					item = {KIND_MAP_SLOT, mw->module->id, (int) i};
+					found = true;
+				}
+			}
+		}
+	}
 	if (found) {
 		auto it = S.ids.find(std::make_tuple(item.moduleId, (int) item.kind, item.index));
 		if (it != S.ids.end() && S.items.count(it->second))
@@ -3748,11 +5344,19 @@ void poll() {
 	double now = system::getTime();
 	if (S.pendingRelease && now >= S.releaseTime) {
 		auto it = S.items.find(S.pendingRelease);
-		if (it != S.items.end())
-			if (engine::ParamQuantity* pq = paramFor(it->second))
-				pq->setValue(pq->getMinValue());
+		// Clear it first: the release may open a dialog, which runs other
+		// code before returning
 		S.pendingRelease = 0;
+		if (it != S.items.end()) {
+			app::ParamWidget* pw = NULL;
+			if (paramFor(it->second, &pw) && pw) {
+				event::DragEnd e;
+				e.button = GLFW_MOUSE_BUTTON_LEFT;
+				pw->onDragEnd(e);
+			}
+		}
 	}
+	watchLogin(now);
 	if (!S.delayedAnnouncement.empty() && now >= S.delayedAnnouncementTime) {
 		std::string text = S.delayedAnnouncement;
 		S.delayedAnnouncement.clear();
@@ -3763,6 +5367,10 @@ void poll() {
 	S.lastPoll = now;
 	checkPatchChange();
 	checkMidiMap();
+	checkSlotLearning();
+	checkCatModuleLearning();
+	checkMicroLearning();
+	checkCellLearning();
 	refresh();
 }
 
@@ -3772,6 +5380,7 @@ struct Ticker : widget::Widget {
 	void step() override {
 		widget::Widget::step();
 		runGuarded("poll", []() { poll(); });
+		runGuarded("screen reader requests", []() { platformServiceRequests(); });
 	}
 };
 
@@ -3822,16 +5431,36 @@ void tryAutoAttach() {
 		return;
 	if (!APP->window || !APP->window->win || !APP->scene || !APP->patch)
 		return;
-	GLFWwindow* win = APP->window->win;
-	if (!glfwGetWindowAttrib(win, GLFW_VISIBLE) || !glfwGetWindowAttrib(win, GLFW_FOCUSED))
-		return;
-	static double lastCheck = -1;
+	// Log why it isn't on at the first check, and again if it still isn't on
+	// 10 seconds later, so a problem report's log.txt says
+	static double firstCheck = -1;
+	static int reports = 0;
 	double now = system::getTime();
-	if (lastCheck >= 0 && now - lastCheck < 0.5)
+	if (firstCheck < 0)
+		firstCheck = now;
+	bool report = reports == 0 || (reports == 1 && now - firstCheck >= 10);
+	const char* when = reports == 0 ? "at the first check" : "10 seconds after the first check";
+	GLFWwindow* win = APP->window->win;
+	if (!glfwGetWindowAttrib(win, GLFW_VISIBLE) || !glfwGetWindowAttrib(win, GLFW_FOCUSED)) {
+		if (report) {
+			reports++;
+			INFO("Rack Access: not on yet %s, because Rack's window is not %s. It turns on when Rack's window is in front and a screen reader is running.",
+				when, glfwGetWindowAttrib(win, GLFW_VISIBLE) ? "in front" : "visible");
+		}
+		return;
+	}
+	static double lastCheck = -1;
+	if (lastCheck >= 0 && now - lastCheck < 0.5 && !report)
 		return;
 	lastCheck = now;
-	if (!platformScreenReaderRunning())
+	if (!platformScreenReaderRunning()) {
+		if (report) {
+			reports++;
+			INFO("Rack Access: not on %s, because no screen reader was found: %s. Add the Access module to turn accessibility on without one.",
+				when, platformScreenReaderReport().c_str());
+		}
 		return;
+	}
 	INFO("Rack Access: a screen reader is running, so turning on");
 	attach();
 }
@@ -3860,8 +5489,14 @@ void accessInit() {
 }
 
 // Called when Rack saves its settings, about every 15 seconds, on its main
-// thread. Linux has no earlier way to notice Rack's window is ready.
+// thread. Linux has no earlier way to notice Rack's window is ready; on
+// Windows and macOS it is a fallback.
 void accessSettingsTick() {
+	static bool seen = false;
+	if (!seen) {
+		seen = true;
+		INFO("Rack Access: Rack asked for the plugin's settings for the first time");
+	}
 	rackaccess::runGuarded("start-up", []() { rackaccess::tryAutoAttach(); });
 }
 
@@ -3869,6 +5504,7 @@ void accessSettingsTick() {
 json_t* accessSettingsToJson() {
 	json_t* rootJ = json_object();
 	json_object_set_new(rootJ, "speakCableColours", json_boolean(rackaccess::speakCableColours));
+	json_object_set_new(rootJ, "speakMappings", json_boolean(rackaccess::speakMappings));
 	return rootJ;
 }
 
@@ -3876,6 +5512,9 @@ void accessSettingsFromJson(json_t* rootJ) {
 	json_t* j = json_object_get(rootJ, "speakCableColours");
 	if (j && json_is_boolean(j))
 		rackaccess::speakCableColours = json_boolean_value(j);
+	j = json_object_get(rootJ, "speakMappings");
+	if (j && json_is_boolean(j))
+		rackaccess::speakMappings = json_boolean_value(j);
 }
 
 struct AccessModule : engine::Module {

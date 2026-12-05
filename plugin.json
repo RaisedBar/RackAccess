@@ -12,7 +12,7 @@
   "manualUrl": "https://github.com/RaisedBar/RackAccess#readme",
   "sourceUrl": "https://github.com/RaisedBar/RackAccess",
   "donateUrl": "https://www.paypal.com/donate?hosted_button_id=XPP47PSHR5T6G",
-  "changelogUrl": "",
+  "changelogUrl": "https://github.com/RaisedBar/RackAccess/releases",
   "modules": [
     {
       "slug": "Access",
