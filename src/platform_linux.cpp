@@ -1,12 +1,16 @@
-// Rack Access on Linux: AT-SPI (for Orca) through AccessKit's Unix adapter,
-// keys from Rack's GLFW window (platform_glfw.cpp), and menus and dialogs
-// shown with zenity.
+// Rack Access on Linux: AT-SPI (for Orca and Linda) through AccessKit's Unix
+// adapter, keys from Rack's GLFW window (platform_glfw.cpp), and menus and
+// dialogs shown with yad if it is installed, or zenity.
 //
 // Design notes:
 // - Plugins on Linux have no toolkit for menus and dialogs. Rack itself shows
 //   its file dialogs with zenity, so Rack users have it already, and its
 //   windows are ordinary GTK ones, which Orca reads. Menus are zenity lists:
 //   choosing a submenu opens another list, and Escape goes back a level.
+// - zenity 4 (Ubuntu 24.04 and later) uses GTK 4, and Linda can't read a
+//   GTK 4 window as it opens: the focused object isn't there yet when Linda
+//   asks, Linda gives up, and says "desktop pane". yad takes nearly the same
+//   arguments and uses GTK 3, which Linda reads, so it is used when installed.
 // - AccessKit's Unix adapter calls its handlers on its own thread. The tree
 //   factories only read the core's last description, under a lock, and
 //   actions are queued for Rack's main thread.
@@ -34,6 +38,8 @@ extern char** environ;
 using namespace rack;
 
 namespace rackaccess {
+
+const bool platformReadsTextValue = false;
 namespace {
 
 accesskit_unix_adapter* adapter = NULL;
@@ -81,16 +87,86 @@ std::string markupEscape(const std::string& s) {
 	return out;
 }
 
-// Runs zenity with these arguments and waits for it. Returns its exit code
+// While a zenity window is open, Rack's main thread waits for it, so GLFW
+// never reports that Rack's window lost focus, and AccessKit would go on
+// telling the screen reader that Rack is focused: Linda then stays silent in
+// the dialog. Saying so before zenity's window is there doesn't work either:
+// zenity's GTK 4 windows don't mark themselves active, so Linda finds no
+// window in front and settles on the desktop. So wait until zenity's window
+// has really taken the keyboard focus, as it would if Rack weren't waiting,
+// then tell AccessKit. Afterwards report whether Rack's window really has
+// focus; GLFW's focus callback corrects it again when its events arrive.
+bool rackWindowFocused() {
+	// GLFW asks the X server, so this is the focus now, not GLFW's last event
+	return glfwGetWindowAttrib(APP->window->win, GLFW_FOCUSED) != 0;
+}
+
+struct FocusFollowsZenity {
+	bool told = false;
+	// Waits up to 5 seconds for focus to leave Rack's window, or for zenity
+	// to end. Returns true, with its status, if zenity has already ended.
+	bool waitForFocusToLeave(pid_t pid, int& status) {
+		bool ended = false;
+		for (int i = 0; i < 250; i++) {
+			if (waitpid(pid, &status, WNOHANG) == pid) {
+				ended = true;
+				break;
+			}
+			if (!rackWindowFocused())
+				break;
+			usleep(20000);
+		}
+		if (adapter && !ended) {
+			accesskit_unix_adapter_update_window_focus_state(adapter, false);
+			told = true;
+		}
+		return ended;
+	}
+	~FocusFollowsZenity() {
+		if (adapter && told)
+			accesskit_unix_adapter_update_window_focus_state(adapter, rackWindowFocused());
+	}
+};
+
+// yad if it is on the PATH, otherwise zenity; decided once
+bool onPath(const char* name) {
+	const char* path = getenv("PATH");
+	if (!path)
+		return false;
+	std::string dirs = path;
+	size_t start = 0;
+	while (start <= dirs.size()) {
+		size_t end = dirs.find(':', start);
+		if (end == std::string::npos)
+			end = dirs.size();
+		std::string dir = dirs.substr(start, end - start);
+		if (!dir.empty() && ::access((dir + "/" + name).c_str(), X_OK) == 0)
+			return true;
+		start = end + 1;
+	}
+	return false;
+}
+
+bool useYad() {
+	static int yad = -1;
+	if (yad < 0) {
+		yad = onPath("yad") ? 1 : 0;
+		INFO("Rack Access: menus and dialogs use %s", yad ? "yad" : "zenity");
+	}
+	return yad == 1;
+}
+
+// Runs yad or zenity with these arguments, which both understand, and waits for it. Returns its exit code
 // (0 for OK, 1 for Cancel or Escape), or -1 if it couldn't run, and puts
 // what it printed in out.
 int runZenity(const std::vector<std::string>& args, std::string& out) {
+	const char* tool = useYad() ? "yad" : "zenity";
 	out.clear();
 	int fds[2];
 	if (pipe(fds) != 0)
 		return -1;
 	std::vector<std::string> all;
-	all.push_back("zenity");
+	all.push_back(tool);
 	all.insert(all.end(), args.begin(), args.end());
 	std::vector<char*> argv;
 	for (std::string& a : all)
@@ -102,27 +178,32 @@ int runZenity(const std::vector<std::string>& args, std::string& out) {
 	posix_spawn_file_actions_adddup2(&actions, fds[1], 1);
 	posix_spawn_file_actions_addclose(&actions, fds[0]);
 	pid_t pid;
-	int err = posix_spawnp(&pid, "zenity", &actions, NULL, argv.data(), environ);
+	int err = posix_spawnp(&pid, tool, &actions, NULL, argv.data(), environ);
 	posix_spawn_file_actions_destroy(&actions);
 	close(fds[1]);
 	if (err != 0) {
 		close(fds[0]);
-		WARN("Rack Access: could not run zenity: %s", strerror(err));
+		WARN("Rack Access: could not run %s: %s", tool, strerror(err));
 		return -1;
 	}
+	FocusFollowsZenity focus;
+	int status = 0;
+	// yad and zenity print only when they close, so the pipe can't fill while this waits
+	bool ended = focus.waitForFocusToLeave(pid, status);
 	char buf[4096];
 	ssize_t n;
 	while ((n = read(fds[0], buf, sizeof(buf))) > 0)
 		out.append(buf, n);
 	close(fds[0]);
-	int status = 0;
-	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+	if (!ended) {
+		while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+		}
 	}
 	if (!WIFEXITED(status))
 		return -1;
 	int code = WEXITSTATUS(status);
 	if (code == 127) {
-		WARN("Rack Access: zenity is not installed");
+		WARN("Rack Access: %s is not installed", tool);
 		return -1;
 	}
 	out = trim(out);
@@ -130,7 +211,7 @@ int runZenity(const std::vector<std::string>& args, std::string& out) {
 }
 
 void zenityMissing() {
-	announce("Rack Access needs the zenity program for menus and dialogs. Install it with your package manager, for example: sudo apt install zenity.");
+	announce("Rack Access needs the yad or zenity program for menus and dialogs. Install one with your package manager, for example: sudo apt install yad. yad works better with the Linda screen reader.");
 }
 
 // Shows a list and returns the chosen row, -1 if cancelled, or -2 if zenity
@@ -237,7 +318,39 @@ void platformUpdateTree() {
 	accesskit_unix_adapter_update_if_active(adapter, buildIncrementalTree, NULL);
 }
 
-// Orca is the screen reader on Linux desktops: look for its process
+void platformServiceRequests() {}
+
+bool platformReadsGroupNames() {
+	return true;
+}
+
+bool platformNeedsTextRuns() {
+	return true;
+}
+
+bool platformReadsValueFirst() {
+	return false;
+}
+
+// Linda (github.com/getlinda/linda) runs as Python with linda.py as its
+// script, and its process keeps Python's name. "linda say" runs the same
+// script to speak one sentence and exit, so it doesn't count.
+static bool isLindaCommandLine(const std::string& dir) {
+	std::ifstream cmdline(dir + "/cmdline", std::ios::binary);
+	std::string arg;
+	bool script = false;
+	while (std::getline(cmdline, arg, '\0')) {
+		if (script)
+			return arg != "say";
+		size_t slash = arg.rfind('/');
+		if (arg.compare(slash == std::string::npos ? 0 : slash + 1, std::string::npos, "linda.py") == 0)
+			script = true;
+	}
+	return script;
+}
+
+// Orca is the usual screen reader on Linux desktops, and Linda reads through
+// AT-SPI too: look for either one's process
 bool platformScreenReaderRunning() {
 	DIR* proc = opendir("/proc");
 	if (!proc)
@@ -246,15 +359,22 @@ bool platformScreenReaderRunning() {
 	while (struct dirent* d = readdir(proc)) {
 		if (d->d_name[0] < '0' || d->d_name[0] > '9')
 			continue;
-		std::ifstream comm(std::string("/proc/") + d->d_name + "/comm");
+		std::string dir = std::string("/proc/") + d->d_name;
+		std::ifstream comm(dir + "/comm");
 		std::string name;
-		if (std::getline(comm, name) && name == "orca") {
+		if (!std::getline(comm, name))
+			continue;
+		if (name == "orca" || (name.compare(0, 6, "python") == 0 && isLindaCommandLine(dir))) {
 			found = true;
 			break;
 		}
 	}
 	closedir(proc);
 	return found;
+}
+
+std::string platformScreenReaderReport() {
+	return "no Orca or Linda process was found";
 }
 
 void platformShowMenu(const std::vector<MenuSpec>& entries, float, float) {
@@ -305,7 +425,10 @@ bool platformPromptValue(ValuePrompt& p) {
 		}
 		else {
 			KeepFullScreen keep;
-			code = runZenity({"--entry", "--title=" + p.title, "--text=" + markupEscape(p.prompt), "--entry-text=" + text}, out);
+			std::vector<std::string> args = {"--entry", "--title=" + p.title, "--text=" + markupEscape(p.prompt), "--entry-text=" + text};
+			if (p.password)
+				args.push_back("--hide-text");
+			code = runZenity(args, out);
 			if (code < 0) {
 				zenityMissing();
 				return false;
@@ -359,7 +482,13 @@ bool platformChooseModule(ModulePrompt& p) {
 void platformShowError(const std::string& text) {
 	std::string out;
 	KeepFullScreen keep;
-	if (runZenity({"--error", "--title=Rack Access", "--text=" + markupEscape(text)}, out) < 0)
+	// yad has no --error: a message with an error icon and an OK button
+	std::vector<std::string> args;
+	if (useYad())
+		args = {"--title=Rack Access", "--image=dialog-error", "--text=" + markupEscape(text), "--button=OK:0"};
+	else
+		args = {"--error", "--title=Rack Access", "--text=" + markupEscape(text)};
+	if (runZenity(args, out) < 0)
 		announce(text);
 }
 

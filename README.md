@@ -10,7 +10,7 @@ It works on Windows with NVDA or JAWS, on macOS with VoiceOver, and on Linux wit
 - A screen reader:
   - Windows: NVDA or JAWS.
   - macOS: VoiceOver, which is built in.
-  - Linux: Orca, on a desktop such as GNOME, or Linda, the Linux version of NVDA. On Linux you also need the zenity program, which Rack itself needs for its file dialogs.
+  - Linux: Orca, on a desktop such as GNOME, or Linda, the Linux version of NVDA. On Linux you also need the yad or zenity program for menus and dialogs. Rack itself needs zenity for its file dialogs. With a version of Linda from before 3 December 2026, install yad.
 
 ## Getting the plugin
 
@@ -36,7 +36,7 @@ The plugin files are also built automatically on GitHub for every change, if you
 
 Keys that are different on Windows:
 
-- The Applications key or Shift+F10 opens the menu for the focused control or port.
+- The Applications key, Shift+F10 or Control+M opens the menu for the focused control or port.
 - Control is the command key, as in Control+B to add a module.
 
 ## Setting up on macOS
@@ -54,19 +54,23 @@ Keys that are different on Windows:
 Keys that are different on macOS:
 
 - Command is the command key where Windows uses Control: Command+B adds a module, Command+Enter opens the module's menu, Command+D duplicates a module, and so on.
-- Control+Tab and Control+Shift+Tab still move between modules, because Command+Tab switches apps.
-- On most Mac keyboards, function keys need the Fn key: F2 is Fn+F2 and F10 is Fn+F10.
-- There is no Applications key: use VoiceOver's own menu command, VO+Shift+M, to open the menu for the focused control or port.
+- Control+Tab and Control+Shift+Tab still move between modules, because Command+Tab switches apps. Control+Space and Control+Shift+Space, for selecting modules, also use the Control key, because Command+Space opens Spotlight.
+- Control+M or Shift+F10 opens the menu for the focused control, port or text box, as there is no Applications key. Control+M uses the Control key itself, not Command. Command+Enter or Control+Enter opens the focused module's menu, so the same keys work as on Windows.
+- Rack's menus are also in the Mac's own menu bar while Rack Access is on, so VoiceOver's menu bar command reaches them: press VO+M, then Right Arrow past the app menu to File, Edit, View, Engine, Library and Help. F10 opens the same menus, as one menu.
+- VoiceOver's own menu command, VO+Shift+M, does not open Rack Access's menus, because AccessKit, the library Rack Access uses, doesn't support it on the Mac. Use Control+M, Shift+F10 or Command+Enter instead.
+- Function keys: whether you need the Fn key depends on "Use F1, F2, etc. keys as standard function keys" in System Settings, under Keyboard. With it off, as it is when a Mac is new, press Fn with them: Fn+F2, Fn+F10, Fn+Shift+F10. With it on, press them on their own. On a MacBook's flat top row of keys it is easy to press the key next to the one you meant. Counting from the Touch ID button at the right-hand end, F12 is the first key to its left and F10 the third.
 
 ## Setting up on Linux
 
-1. Make sure zenity is installed. On Ubuntu or Debian: sudo apt install zenity
+1. Install yad, or make sure zenity is installed. On Ubuntu or Debian: sudo apt install yad. Rack Access uses yad when it is installed, and zenity otherwise. Versions of Linda from before 3 December 2026 can't read zenity's windows on Ubuntu 24.04 and later, because they use GTK 4: they say "desktop pane" instead. Newer versions of Linda read them. yad uses GTK 3, which every version of Linda and Orca reads.
 2. Close Rack if it is running.
 3. Copy the .vcvplugin file into Rack's plugins folder: ~/.local/share/Rack2/plugins-lin-x64. (If you have set XDG_DATA_HOME, it is under that folder instead of ~/.local/share.)
 4. Turn Orca on (in GNOME, press Super+Alt+S), or start Linda.
 5. Start Rack. About 15 seconds after it starts, you should hear "Rack Access on". Linux has no earlier way for the plugin to notice that Rack's window is ready. To have it turn on straight away, add the Access module to your template patch, as described below.
 
-Menus and dialogs on Linux appear as separate zenity windows. In a menu, choosing an item that is a submenu opens another list, and Escape goes back a level. The module browser asks for a search first, then shows the matching modules in a list.
+Menus and dialogs on Linux appear as separate yad or zenity windows. In a menu, choosing an item that is a submenu opens another list, and Escape goes back a level. The module browser asks for a search first, then shows the matching modules in a list.
+
+On Linux, a knob's value, a port's cables and the first line of a text box are read from the description, after the name and role, because AccessKit can only give screen readers numbers as values there. The screen reader speaks the new value itself when it changes.
 
 ## Turning on without a screen reader running
 
@@ -76,13 +80,13 @@ To have the Access module in every new patch: add it to a patch (Control+B, or C
 
 ## Keys
 
-These work while Rack's window has focus. "Control" means Command on a Mac, except in Control+Tab.
+These work while Rack's window has focus. "Control" means Command on a Mac, except in Control+Tab, Control+Shift+Tab, Control+Space and Control+Shift+Space, which use the Control key on a Mac too, as does Control+M. Control+Enter works on a Mac as well as Command+Enter.
 
 Moving around:
 
 - Tab and Shift+Tab: next or previous control, text box, input or output, in the order they appear on the panel.
 - Control+Tab and Control+Shift+Tab: the next or previous module.
-- A module with no knobs, switches, ports or text boxes, such as MIDI-Map or Blank, has a single "Module menu" button instead, so Tab still reaches it. Enter on it opens the module's menu.
+- A module with no knobs, switches, ports or text boxes, such as Blank, has a single "Module menu" button instead, so Tab still reaches it. Enter on it opens the module's menu.
 
 Changing values:
 
@@ -92,25 +96,32 @@ Changing values:
 - Home and End: set it to its minimum or maximum.
 - Enter or Space on a knob, or F2: type an exact value.
 - Enter or Space on a switch: move it to its next position. On a button: press it.
+- Buttons that stay pressed until pressed again, such as the mute buttons of Fundamental's Mutes, are toggle buttons: they say "pressed" or "not pressed", and Enter or Space switches them.
 - Delete or Backspace: reset the control to its default value.
-- Enter or F2 on a text box: edit its text.
-- The control's menu (Applications key or Shift+F10) has Type a value and Reset to default, then Rack's own menu for the control: a switch's positions, Unmap when the control is mapped with the MIDI-Map module, and any items the module's developer added.
+- Enter or F2 on a text box: edit its text. Only the first line of a text box is read as you move to it; edit it to read all of it. In the editing box on Windows and macOS, Enter starts a new line, Tab moves to the OK and Cancel buttons, and Escape cancels. On Linux the text opens in a yad or zenity window.
+- The control's menu (Applications key, Shift+F10 or Control+M) has Type a value and Reset to default, then Rack's own menu for the control: a switch's positions, Unmap when the control is mapped with the MIDI-Map module, and any items the module's developer added.
 
 MIDI controllers:
 
 - To control a knob, switch or button from a MIDI controller, first add Rack's MIDI-Map module (Control+B) and choose your controller as its MIDI device in its menu (Control+Enter). Then, on the control, open its menu and choose "Map to MIDI controller", and move a knob or slider on your controller. Rack Access says which controller number (CC) it is now mapped to. Escape cancels while it is waiting.
+- You can also map from MIDI-Map's own slots, which Tab reaches as "Slot 1", "Slot 2" and so on. Each says its mapping, such as "Slot 1, CC 1, VCF Cutoff frequency", or "unmapped". Rack shows the slots in use plus one empty one. Press Enter on a slot to make it learn, as clicking it does in Rack, then move to any knob, switch or button and press Enter on it, then move a controller. The controller can also be moved first. Enter on the slot again stops learning, and Escape cancels. Delete or Backspace on a slot unmaps it, as a right-click does, and the slot's menu has Learn and Unmap.
+- When focus arrives on a mapped control, it says its mapping last, after its value, such as "mapped to CC 1 from KeyStep", naming the MIDI device of the MIDI-Map module that holds the mapping. Once the value changes, only the value is read. Control+Shift+M turns this on or off; it is on at first, and the choice is saved in Rack's settings. It is also in Rack's View menu (F10) as "Speak control mappings".
 - The MIDI-Map module's own menu (Control+Enter) lists its mappings, with Unmap for each. A mapped control's menu also has Unmap.
 - This works by doing what the mouse does on MIDI-Map's panel, because Rack doesn't let plugins control MIDI-Map directly. If a future version of Rack changes MIDI-Map, Rack Access will say it can't find an empty slot.
+- Rack's MIDI-Map learns only controllers (CC), not notes. To map a note, such as a pad or key, to a control, use MIDI-CAT or MIDI-CAT XL from stoermelder's PackOne, free in the VCV Library. Their slots work like MIDI-Map's: press Enter on a slot, then Enter on a control, then move a controller or press a key or pad. A slot says its mapping, such as "Slot 1, note C 4, Mutes Row 1 mute". The slot's menu (Control+M) has MIDI-CAT's own settings for it, such as "Input mode for notes", where Toggle makes each press of a key switch a button on or off. A control mapped by MIDI-CAT says "mapped to note C 4 from" its device.
+- MIDI-CAT can also map every control of a module at once: in its module menu (Control+Enter), choose "Clear first" or "Keep MIDI assignments" under "Map module (select)", then move to any control or port of the module to map and press Enter. Its MEM expander's "Apply mapping" works the same way.
+- stoermelder's CV-MAP and CV-PAM have slots too. A CV-MAP slot lets a channel of one of its polyphonic inputs move a control, and reads like "Slot 1, input 1 channel 3, VCO Frequency". A CV-PAM slot sends a control's changes to a channel of one of its outputs, and reads like "Slot 1, VCO Frequency, output 1 channel 3". Press Enter on a slot, then Enter on a control. stoermelder's µMAP maps one control with its Map button: press Enter on Map, then Enter on a control of another module. On all of these, Escape cancels and Delete unmaps.
+- Rack's MIDI-CC, MIDI-Gate, CV-CC and CV-Gate modules each have 16 cells, each holding a CC number or a note. Tab reaches them before the module's ports, named like the port each one feeds, such as "Cell 3, CC 21" or "Gate 1, note C4". Press Enter on a cell to make it learn, as clicking it does in Rack. On MIDI-CC and MIDI-Gate, move a controller or play a note on your MIDI device, and Rack Access says what the cell is now set to. On all four you can instead type a CC number, or a note name such as C4 or F#3, and press Enter. Escape cancels and keeps what the cell had.
 
 Cables:
 
-- Each input and output says what it is connected to, and by what colour of cable, such as "connected to VCF Audio input by a red cable". Rack's five standard colours are called red, yellow, green, blue and purple. Colours you have named in Rack's View menu, under Cable colors, use your names. Any other colour is described by its nearest plain colour name.
+- Each input and output says what it is connected to, and the colour of each cable, such as "connected to VCO Saw output, red cable". On a Mac, VoiceOver reads the port's own name first. Connecting, moving and removing cables is announced the same way, starting from the focused port, such as "VCF Cutoff input connected to VCO Saw output, red cable", or "disconnected from", or "is already connected to". Rack's five standard colours are called red, yellow, green, blue and purple. Colours you have named in Rack's View menu, under Cable colors, use your names. Any other colour is described by its nearest plain colour name.
 - Control+Shift+C: turn cable colours on or off, for less speech. With them off, ports just say what they are connected to. The colour menus still name every colour. The choice is saved in Rack's settings, so it stays as you left it. It is also in Rack's View menu (F10) as "Speak cable colours".
 - Enter or Space on an input or output: start a cable. Tab then moves only between ports it can connect to. Enter on one connects it.
 - Escape: cancel the cable you started.
 - Shift+Enter on an input or output that has a cable: pick up its most recent cable at that end, to move it, as dragging it does in Rack. Tab then moves only between ports of the same kind. Enter on one moves the cable there, keeping its colour. Escape leaves it where it was.
 - Delete or Backspace on an input or output: remove its most recent cable.
-- The port's menu (Applications key, Shift+F10, or VO+Shift+M on a Mac) lists its cables, with Go to, Move, Copy and Delete for each. Copy makes a new cable that keeps the original's other end and colour, like Control+Shift+drag in Rack. The menu can also start a new cable in a colour of your choice, and change the colour of each cable on the port, as in Rack. The current colour is checked. When a port has more than one cable, "Colour of all cables" changes them all at once, in one undo step.
+- The port's menu (Applications key, Shift+F10 or Control+M) lists its cables, with Go to, Move, Copy and Delete for each. Copy makes a new cable that keeps the original's other end and colour, like Control+Shift+drag in Rack. The menu can also start a new cable in a colour of your choice, and change the colour of each cable on the port, as in Rack. The current colour is checked. When a port has more than one cable, "Colour of all cables" changes them all at once, in one undo step.
 
 Modules:
 
@@ -143,7 +154,7 @@ Working with a sighted helper:
 
 Rack:
 
-- F10: Rack's menus, File, Edit, View, Engine, Library and Help, as one menu.
+- F10: Rack's menus, File, Edit, View, Engine, Library and Help, as one menu. On a Mac they are also in the Mac's menu bar, reached with VO+M.
 - Control+Z: undo, and Control+Shift+Z: redo, as in Rack. Rack Access says what was undone or redone, such as "Undo move knob, VCO Frequency" or "Undo add cable, from VCO Sine output to VCF Audio input", and the focused control's new value if it changed. Undo and Redo in Rack's Edit menu (F10) say the same. Every change made with Rack Access can be undone.
 - Control+Shift+F3: hear how much of the CPU Rack's engine is using, as an average and a peak percentage, the same figures as Rack's menu bar.
 - F3: show or hide CPU meters on every module's panel, as in Rack, for a sighted helper. Rack Access says which. Rack does not let plugins read each module's meter, so only the total can be spoken.

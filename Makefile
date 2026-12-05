@@ -10,6 +10,21 @@ AK_ZIP := accesskit-c-$(AK_VERSION).zip
 AK ?= dep/accesskit-c-$(AK_VERSION)
 
 FLAGS += -I$(AK)/include
+
+# The commit the plugin is built from, logged at start-up so a problem
+# report's log.txt says which build it came from
+RACKACCESS_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null)
+ifneq ($(RACKACCESS_COMMIT),)
+	FLAGS += -DRACKACCESS_COMMIT='"$(RACKACCESS_COMMIT)"'
+endif
+# A log file of Rack Access's own (rack-access-log.txt in Rack's user
+# folder), for test builds while Mac logging is investigated. Off by
+# default, as in releases; for a test build: make RACKACCESS_FILELOG=1
+RACKACCESS_FILELOG ?= 0
+ifeq ($(RACKACCESS_FILELOG), 1)
+	FLAGS += -DRACKACCESS_FILELOG
+endif
+
 SOURCES += src/plugin.cpp src/Access.cpp
 DISTRIBUTABLES += res LICENSE.txt
 

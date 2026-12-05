@@ -8,8 +8,10 @@
 // Threads: everything here runs on Rack's main thread, except where noted.
 
 #include <rack.hpp>
+#include "filelog.hpp"
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -35,6 +37,11 @@ void queueAction(accesskit_action action, accesskit_node_id target);
 // Command on macOS. Returns true if the plugin used the key.
 bool handleKey(int key, int mods);
 
+// Focus came back to Rack's window from a dialog, menu or another window.
+// Where screen readers don't read group names, the focused control is then
+// read with its module's name, as JAWS and NVDA read it on Windows.
+void focusReturned();
+
 // Turns accessibility on, or off when Rack's window is closing
 bool attach();
 void detach();
@@ -57,6 +64,11 @@ void runGuarded(const char* where, const std::function<void()>& f);
 
 // --- Provided by each platform ---
 
+// Whether screen readers get text values, such as a text box's text or a
+// port's cables, from a node's value. AccessKit's AT-SPI adapter only gives
+// numbers as values, so on Linux the core puts such text in the description.
+extern const bool platformReadsTextValue;
+
 // Called from the plugin's init(), before Rack's window exists: start
 // watching for Rack's window, to turn on by itself
 void platformInit();
@@ -69,7 +81,29 @@ void platformDetach();
 // Sends buildIncrementalTree() to AccessKit, if a screen reader is listening
 void platformUpdateTree();
 
+// Called once a frame from Rack's thread. On macOS, answers the screen
+// reader's waiting requests now, instead of one per frame; does nothing on
+// the other platforms.
+void platformServiceRequests();
+
 bool platformScreenReaderRunning();
+
+// What platformScreenReaderRunning() checked and found, in a sentence for
+// the log, when it found no screen reader
+std::string platformScreenReaderReport();
+
+// Whether screen readers here read a group's name when focus moves into it
+// (JAWS, NVDA and Orca do; VoiceOver doesn't). If not, the core adds the
+// module's name to the control focus lands on.
+bool platformReadsGroupNames();
+
+// Whether screen readers here need a text box's text as text runs (VoiceOver
+// and Orca do; on Windows the value is read, and is left as it was).
+bool platformNeedsTextRuns();
+
+// Whether screen readers here read a control's value before its name
+// (VoiceOver does). If so, a port's connections go after its name.
+bool platformReadsValueFirst();
 
 // A menu, built by the core from its own items and Rack's menus
 struct MenuSpec {
@@ -88,6 +122,14 @@ struct MenuSpec {
 	std::vector<MenuSpec> children;  // for SUBMENU
 };
 
+// The titles of Rack's own menus (File, Edit, View, Engine, Library, Help),
+// and one of those menus, for showing them in the system's menu bar. The
+// entries' actions stay usable while keep is held; release it once the
+// menu has closed and any chosen action has run. Returns false if the menu
+// couldn't be built, or accessibility is off.
+std::vector<std::string> rackMenuBarTitles();
+bool rackMenuBarMenu(int index, std::vector<MenuSpec>& entries, std::shared_ptr<void>& keep);
+
 // Shows a menu near (x, y), in physical pixels from the top left of the
 // window's content, waits for a choice, and runs the chosen entry's action
 void platformShowMenu(const std::vector<MenuSpec>& entries, float x, float y);
@@ -102,6 +144,8 @@ struct ValuePrompt {
 	// Several lines of text, where Enter starts a new line. Lines are
 	// separated by \n.
 	bool multiline = false;
+	// Hide the typed text, as in a password box
+	bool password = false;
 	// Checks and applies the answer, given exactly as typed. Returns "" when
 	// done, or an error message to show while the prompt stays open for
 	// another try.

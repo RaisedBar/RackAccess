@@ -29,6 +29,8 @@
 using namespace rack;
 
 namespace rackaccess {
+
+const bool platformReadsTextValue = true;
 namespace {
 
 // From uiautomationcoreapi.h, which does not compile on its own under MinGW.
@@ -549,10 +551,28 @@ void platformUpdateTree() {
 		raise(accesskit_windows_adapter_update_if_active(adapter, buildIncrementalTree, NULL));
 }
 
+void platformServiceRequests() {}
+
+bool platformReadsGroupNames() {
+	return true;
+}
+
+bool platformNeedsTextRuns() {
+	return false;
+}
+
+bool platformReadsValueFirst() {
+	return false;
+}
+
 bool platformScreenReaderRunning() {
 	BOOL on = FALSE;
 	SystemParametersInfoW(SPI_GETSCREENREADER, 0, &on, 0);
 	return on != FALSE;
+}
+
+std::string platformScreenReaderReport() {
+	return "Windows says no screen reader is running (SPI_GETSCREENREADER is off)";
 }
 
 // Sees keys inside our menu's own loop. Enter on an item marked
@@ -616,7 +636,7 @@ bool platformPromptValue(ValuePrompt& p) {
 	// The label comes just before the field, so screen readers use it as the field's name
 	t.item(SS_LEFT | SS_NOPREFIX, 7, 7, 206, 18, 0xFFFF, 0x0082, widen(p.prompt));
 	if (p.choices.empty())
-		t.item(ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 7, 28, 206, 14, ID_VALUE, 0x0081, L"");
+		t.item(ES_AUTOHSCROLL | (p.password ? ES_PASSWORD : 0) | WS_BORDER | WS_TABSTOP, 7, 28, 206, 14, ID_VALUE, 0x0081, L"");
 	else
 		t.item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 7, 28, 206, 120, ID_VALUE, 0x0085, L"");
 	t.item(BS_DEFPUSHBUTTON | WS_TABSTOP, 109, 50, 50, 14, IDOK, 0x0080, L"OK");
