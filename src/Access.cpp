@@ -109,10 +109,11 @@ const accesskit_node_id ROOT_ID = 1;
 const accesskit_node_id ANNOUNCE_ID = 2;
 
 // KIND_TEXT_RUN is not an item: it only names the lines of a text box's text
-enum ItemKind { KIND_MODULE, KIND_PARAM, KIND_INPUT, KIND_OUTPUT, KIND_TEXT, KIND_TEXT_RUN, KIND_CELL, KIND_MAP_SLOT };
+enum ItemKind { KIND_MODULE, KIND_PARAM, KIND_INPUT, KIND_OUTPUT, KIND_TEXT, KIND_TEXT_RUN, KIND_CELL, KIND_MAP_SLOT, KIND_NOTE };
 
 // Something the keyboard can focus: a knob, switch, button, input, output,
-// text box, or a cell of a MIDI module (see gridCells).
+// text box, a cell of a MIDI module (see gridCells), or a key of
+// Fundamental Quantizer's keyboard (see quantizerKeys).
 struct Item {
 	ItemKind kind;
 	int64_t moduleId;
@@ -647,6 +648,87 @@ std::string cellHelp(ModuleWidget* mw) {
 			: "Press Enter, then play a note, or type a note such as C4 or F#3 and press Enter";
 	return cc ? "Press Enter, then type a CC number and press Enter"
 		: "Press Enter, then type a note such as C4 or F#3 and press Enter";
+}
+
+// --- Fundamental Quantizer's keyboard ---
+//
+// Quantizer's 12 keys choose the notes of its scale. They aren't Rack
+// parameters, only widgets that flip the module's enabledNotes when
+// clicked, so they are found by their place: the module's LED display holds
+// them, the white keys (C D E F G A B) first, then the black ones
+// (C# D# F# G# A#). Their state is read from, and set through, the module's
+// saved data, which holds enabledNotes. If a later Fundamental changes the
+// keyboard, there are no keys to Tab to, rather than wrong ones.
+
+void announce(const std::string& text);
+
+bool isQuantizer(ModuleWidget* mw) {
+	return mw && mw->module && mw->model && mw->model->plugin && mw->model->plugin->slug == "Fundamental"
+		&& mw->model->slug == "Quantizer";
+}
+
+// The keys, by note: C is 0, B is 11
+std::vector<widget::Widget*> quantizerKeys(ModuleWidget* mw) {
+	static const int notes[12] = {0, 2, 4, 5, 7, 9, 11, 1, 3, 6, 8, 10};
+	std::vector<widget::Widget*> out;
+	if (!isQuantizer(mw))
+		return out;
+	for (widget::Widget* c : mw->children) {
+		app::LedDisplay* d = dynamic_cast<app::LedDisplay*>(c);
+		if (!d || d->children.size() != 12)
+			continue;
+		out.assign(12, NULL);
+		int i = 0;
+		for (widget::Widget* k : d->children) {
+			if (!dynamic_cast<widget::OpaqueWidget*>(k)) {
+				out.clear();
+				break;
+			}
+			out[notes[i++]] = k;
+		}
+		if (!out.empty())
+			break;
+	}
+	return out;
+}
+
+// Which notes are on, from the module's saved data. False if it can't be read.
+bool quantizerNotes(engine::Module* m, bool enabled[12]) {
+	json_t* rootJ = m->dataToJson();
+	if (!rootJ)
+		return false;
+	json_t* notesJ = json_object_get(rootJ, "enabledNotes");
+	bool ok = notesJ && json_is_array(notesJ) && json_array_size(notesJ) == 12;
+	for (int i = 0; ok && i < 12; i++)
+		enabled[i] = json_is_true(json_array_get(notesJ, i));
+	json_decref(rootJ);
+	return ok;
+}
+
+std::string quantizerNoteName(int note) {
+	static const char* names[12] = {"C", "C sharp", "D", "D sharp", "E", "F", "F sharp", "G", "G sharp", "A", "A sharp", "B"};
+	return names[note % 12];
+}
+
+// Turn a note on or off, as clicking its key does, and make it undoable
+void toggleQuantizerNote(ModuleWidget* mw, int note) {
+	engine::Module* m = mw->module;
+	bool enabled[12];
+	if (note < 0 || note >= 12 || !quantizerNotes(m, enabled)) {
+		announce("Could not change the note. This version of the module may have changed.");
+		return;
+	}
+	json_t* oldJ = m->toJson();
+	json_t* rootJ = m->dataToJson();
+	json_array_set_new(json_object_get(rootJ, "enabledNotes"), note, json_boolean(!enabled[note]));
+	m->dataFromJson(rootJ);
+	json_decref(rootJ);
+	history::ModuleChange* h = new history::ModuleChange;
+	h->name = "change scale";
+	h->moduleId = m->id;
+	h->oldModuleJ = oldJ;
+	h->newModuleJ = m->toJson();
+	APP->history->push(h);
 }
 
 // A latching button: one that stays pressed when clicked, until clicked
@@ -1383,6 +1465,39 @@ void describe() {
 			}
 		}
 
+		// The keys of Fundamental Quantizer, from C up to B. They are
+		// placed as one row across the keyboard, so they are read in that
+		// order rather than from the top of the panel down.
+		std::vector<widget::Widget*> keys = quantizerKeys(mw);
+		bool enabledNotes[12];
+		if (!keys.empty() && quantizerNotes(mw->module, enabledNotes)) {
+			widget::Widget* board = keys[0]->parent;
+			Entry area;
+			placeEntry(area, board, mw);
+			for (int i = 0; i < 12; i++) {
+				Entry e;
+				NodeDesc& n = e.node;
+				n.id = idFor(mid, KIND_NOTE, i);
+				if (!seen.insert(n.id).second)
+					continue;
+				n.role = ACCESSKIT_ROLE_BUTTON;
+				n.label = quantizerNoteName(i);
+				n.toggled = enabledNotes[i] ? 1 : 0;
+				n.stateText = enabledNotes[i] ? "pressed" : "not pressed";
+				n.description = "Note of the scale. Press Enter or Space to turn it on or off.";
+				if (!platformReadsTextValue)
+					n.description = (enabledNotes[i] ? "On. " : "Off. ") + n.description;
+				n.actions = {ACCESSKIT_ACTION_FOCUS, ACCESSKIT_ACTION_CLICK};
+				setBounds(n, keys[i]);
+				e.item = {KIND_NOTE, mid, i};
+				e.top = area.top;
+				e.bottom = area.bottom;
+				e.cy = area.cy;
+				e.cx = area.cx + i * 0.01f;
+				entries.push_back(e);
+			}
+		}
+
 		// A module with nothing to Tab to, such as Blank, gets
 		// one button for its menu, so it can still be reached and used
 		if (entries.empty()) {
@@ -2097,6 +2212,10 @@ void resetFocused() {
 		unmapSlot(it->second);
 		return;
 	}
+	if (it->second.kind == KIND_NOTE) {
+		announce("Notes have no default. Press Space to turn this one on or off.");
+		return;
+	}
 	if (PortWidget* port = portFor(it->second)) {
 		deleteTopCable(port);
 		return;
@@ -2217,6 +2336,10 @@ void enterValue() {
 		return;
 	if (it->second.kind == KIND_TEXT) {
 		editText();
+		return;
+	}
+	if (it->second.kind == KIND_NOTE) {
+		announce("Notes have no value to type. Press Space to turn this one on or off.");
 		return;
 	}
 	app::ParamWidget* pw = NULL;
@@ -2445,6 +2568,12 @@ void activate() {
 	}
 	if (item.kind == KIND_CELL) {
 		learnCell();
+		return;
+	}
+	if (item.kind == KIND_NOTE) {
+		if (ModuleWidget* mw = APP->scene->rack->getModule(item.moduleId))
+			toggleQuantizerNote(mw, item.index);
+		refresh();
 		return;
 	}
 	if (item.kind == KIND_MODULE) {
@@ -4814,6 +4943,19 @@ void contextMenu() {
 		portMenu(port);
 		return;
 	}
+	if (it->second.kind == KIND_NOTE) {
+		std::vector<MenuSpec> m;
+		bool enabled[12];
+		ModuleWidget* mw = APP->scene->rack->getModule(it->second.moduleId);
+		bool on = mw && quantizerNotes(mw->module, enabled) && enabled[it->second.index % 12];
+		MenuSpec t = menuItem(on ? "Turn off" : "Turn on", "Space", []() { activate(); });
+		t.runBeforeClose = true;
+		m.push_back(t);
+		RackMenus rm;
+		appendModuleSubmenu(m, rm);
+		showMenu(m);
+		return;
+	}
 	if (it->second.kind == KIND_CELL) {
 		std::vector<MenuSpec> m;
 		m.push_back(menuItem("Learn", "Enter", []() { learnCell(); }));
@@ -5283,6 +5425,17 @@ accesskit_node_id itemForWidget(widget::Widget* w) {
 			for (widget::Widget* a = w; a && a != mw; a = a->parent) {
 				if (a == cells[i]) {
 					item = {KIND_CELL, mw->module->id, (int) i};
+					found = true;
+				}
+			}
+		}
+	}
+	if (!found) {
+		std::vector<widget::Widget*> keys = quantizerKeys(mw);
+		for (size_t i = 0; i < keys.size() && !found; i++) {
+			for (widget::Widget* a = w; a && a != mw; a = a->parent) {
+				if (a == keys[i]) {
+					item = {KIND_NOTE, mw->module->id, (int) i};
 					found = true;
 				}
 			}
