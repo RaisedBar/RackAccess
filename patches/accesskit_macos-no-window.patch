@@ -1,0 +1,68 @@
+--- a/src/adapter.rs
++++ b/src/adapter.rs
+@@ -288,7 +288,9 @@
+         let tree = context.tree.borrow();
+         let state = tree.state();
+         let root = state.root();
+-        let point = from_ns_point(&view, &root, point);
++        let Some(point) = from_ns_point(&view, &root, point) else {
++            return null_mut();
++        };
+         let node = root.node_at_point(point, &filter).unwrap_or(root);
+         Id::autorelease_return(context.get_or_create_platform_node(node.id())) as *mut _
+     }
+--- a/src/node.rs
++++ b/src/node.rs
+@@ -828,9 +828,10 @@
+                 };
+ 
+                 if node.supports_text_ranges() {
+-                    let point = from_ns_point(&view, node, point);
+-                    let pos = node.text_position_at_point(point);
+-                    return to_ns_range_for_character(&pos);
++                    if let Some(point) = from_ns_point(&view, node, point) {
++                        let pos = node.text_position_at_point(point);
++                        return to_ns_range_for_character(&pos);
++                    }
+                 }
+                 NSRange::new(0, 0)
+             })
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -35,8 +35,9 @@
+     to_ns_range(&range)
+ }
+ 
+-pub(crate) fn from_ns_point(view: &NSView, node: &NodeRef, point: NSPoint) -> Point {
+-    let window = view.window().unwrap();
++pub(crate) fn from_ns_point(view: &NSView, node: &NodeRef, point: NSPoint) -> Option<Point> {
++    // A view that isn't in a window has no screen coordinates.
++    let window = view.window()?;
+     let point = window.convertPointFromScreen(point);
+     let point = view.convertPoint_fromView(point, None);
+     // AccessKit coordinates are in physical (DPI-dependent) pixels, but
+@@ -51,11 +52,14 @@
+             (view_bounds.size.height - point.y) * factor
+         },
+     );
+-    node.transform().inverse() * point
++    Some(node.transform().inverse() * point)
+ }
+ 
+ pub(crate) fn to_ns_rect(view: &NSView, rect: Rect) -> NSRect {
+-    let window = view.window().unwrap();
++    // A view that isn't in a window has no screen coordinates.
++    let Some(window) = view.window() else {
++        return NSRect::ZERO;
++    };
+     // AccessKit coordinates are in physical (DPI-dependent)
+     // pixels, but macOS expects logical (DPI-independent)
+     // coordinates here.
+@@ -76,7 +80,6 @@
+         },
+     };
+     let rect = view.convertRect_toView(rect, None);
+-    let window = view.window().unwrap();
+     window.convertRectToScreen(rect)
+ }
+ 

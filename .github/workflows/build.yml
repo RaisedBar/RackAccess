@@ -41,7 +41,8 @@ jobs:
           # MINGW64, and a plugin should share Rack's C runtime
           msystem: MINGW64
           suppress-deprecation-warnings: msystem-mingw64
-          install: make zip unzip jq wget mingw-w64-x86_64-gcc
+          # git lets the Makefile record the commit the plugin is built from
+          install: make zip unzip jq wget git mingw-w64-x86_64-gcc
 
       - name: Install tools (Linux)
         if: matrix.platform == 'lin-x64'
@@ -74,6 +75,10 @@ jobs:
 
       - name: Install tools
         run: brew install jq wget
+
+      # The Makefile builds a fixed copy of AccessKit's Mac library with Rust
+      - name: Install Rust's Mac targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Get the Rack SDKs
         run: |

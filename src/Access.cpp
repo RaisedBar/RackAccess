@@ -184,6 +184,13 @@ struct State {
 	accesskit_node_id focusId = ROOT_ID;
 	std::string announcement;
 
+	// The place across that Control+Page Up / Down keep to, and the item
+	// they last focused. Forgotten (rowFocus 0) once focus goes elsewhere.
+	accesskit_node_id rowFocus = 0;
+	float rowX = 0;
+	// Where that item's module was, to notice it being moved
+	float rowModuleX = 0;
+
 	// Rebuilt by describe()
 	std::vector<NodeDesc> nodes;           // root first, live region last
 	std::vector<accesskit_node_id> order;  // focusable items in navigation order
@@ -1618,6 +1625,8 @@ void noteFocusModule() {
 }
 
 void refresh() {
+	if (S.focusId != S.rowFocus)
+		S.rowFocus = 0;
 	if (!S.attached)
 		return;
 	noteFocusModule();
@@ -2564,8 +2573,16 @@ accesskit_node_id firstVisitableOf(int64_t moduleId) {
 	return 0;
 }
 
-// Control+Page Up / Control+Page Down: focus the module in the row above or
-// below that is nearest across to the focused one. Nothing moves.
+// How far a place across is from a module: 0 if the module spans it
+float distanceAcross(ModuleWidget* mw, float x) {
+	float left = mw->box.pos.x, right = left + mw->box.size.x;
+	return std::max(0.f, std::max(left - x, x - right));
+}
+
+// Control+Page Up / Control+Page Down: focus the module directly above or
+// below in the next row, or the nearest across if there is a gap. Nothing
+// moves. Repeated presses keep to the place across they started from, as a
+// text editor keeps its column when moving through short lines.
 void moveRow(int dir) {
 	std::vector<std::vector<ModuleWidget*>> rows = moduleRows();
 	if (rows.empty()) {
@@ -2578,6 +2595,8 @@ void moveRow(int dir) {
 		if (std::find(rows[i].begin(), rows[i].end(), current) != rows[i].end())
 			r = i;
 	float x = current ? current->box.getCenter().x : 0;
+	if (current && S.rowFocus && S.rowFocus == S.focusId && current->box.pos.x == S.rowModuleX)
+		x = S.rowX;
 	int target;
 	if (r < 0)
 		target = (dir > 0) ? 0 : (int) rows.size() - 1;
@@ -2591,14 +2610,17 @@ void moveRow(int dir) {
 		announce("Last row");
 		return;
 	}
-	// Nearest across first; if a started cable can't connect to it, the
+	// Nearest to that place first; if a started cable can't connect to it, the
 	// next nearest that it can
 	std::vector<ModuleWidget*> row = rows[target];
 	std::stable_sort(row.begin(), row.end(), [x](ModuleWidget* a, ModuleWidget* b) {
-		return std::fabs(a->box.getCenter().x - x) < std::fabs(b->box.getCenter().x - x);
+		return distanceAcross(a, x) < distanceAcross(b, x);
 	});
 	for (ModuleWidget* mw : row)
 		if (accesskit_node_id id = firstVisitableOf(mw->module->id)) {
+			S.rowFocus = id;
+			S.rowX = x;
+			S.rowModuleX = mw->box.pos.x;
 			setFocus(id);
 			return;
 		}

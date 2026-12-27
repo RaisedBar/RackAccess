@@ -125,7 +125,7 @@ Cables:
 
 Modules:
 
-- Control+Page Up and Control+Page Down: go to the row of modules above or below, landing on the module nearest across to the one you were on. Nothing moves. At the top or bottom it says "First row" or "Last row".
+- Control+Page Up and Control+Page Down: go to the row of modules above or below, landing on the module directly above or below, or the nearest one if there is a gap there. Nothing moves. Repeated presses keep to the place across you started from, even through shorter rows, until you move another way, so going down and back up returns you to the same module. At the top or bottom it says "First row" or "Last row".
 - Control+G: go to a module by its column and row. Type the column, a comma and the row, such as 3, 2 for the third module from the left in the second row. Spaces don't matter. Rows count only rows that have modules, top to bottom, and columns count modules, not their widths. The box starts with the focused module's position. Focus moves to the module's first control.
 - Control+B: add a module after the focused one, using a searchable list. Enter does the same when the patch is empty. In that list, Control+F1 opens the selected module's user manual, as in Rack's own browser, so you can read about a module before adding it.
 - Control+Enter: the focused module's menu, including its own settings and any audio or MIDI device settings.
