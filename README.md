@@ -97,6 +97,7 @@ Changing values:
 - Enter or Space on a knob, or F2: type an exact value.
 - Enter or Space on a switch: move it to its next position. On a button: press it.
 - Buttons that stay pressed until pressed again, such as the mute buttons of Fundamental's Mutes, are toggle buttons: they say "pressed" or "not pressed", and Enter or Space switches them.
+- The 12 keys of Fundamental's Quantizer, which choose the notes of its scale, are toggle buttons too. Tab reaches them from C up to B, before the Pre-offset knob. As when clicking them in Rack, Control+Z doesn't undo a change to them; press the key again instead.
 - Delete or Backspace: reset the control to its default value.
 - Enter or F2 on a text box: edit its text. Only the first line of a text box is read as you move to it; edit it to read all of it. In the editing box on Windows and macOS, Enter starts a new line, Tab moves to the OK and Cancel buttons, and Escape cancels. On Linux the text opens in a yad or zenity window.
 - The control's menu (Applications key, Shift+F10 or Control+M) has Type a value and Reset to default, then Rack's own menu for the control: a switch's positions, Unmap when the control is mapped with the MIDI-Map module, and any items the module's developer added.

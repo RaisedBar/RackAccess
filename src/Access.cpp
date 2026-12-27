@@ -717,7 +717,8 @@ std::string quantizerNoteName(int note) {
 	return names[note % 12];
 }
 
-// Turn a note on or off, as clicking its key does, and make it undoable
+// Turn a note on or off, as clicking its key does. Like a click in Rack, it
+// is not a step in the undo history.
 void toggleQuantizerNote(ModuleWidget* mw, int note) {
 	engine::Module* m = mw->module;
 	bool enabled[12];
@@ -725,17 +726,10 @@ void toggleQuantizerNote(ModuleWidget* mw, int note) {
 		announce("Could not change the note. This version of the module may have changed.");
 		return;
 	}
-	json_t* oldJ = m->toJson();
 	json_t* rootJ = m->dataToJson();
 	json_array_set_new(json_object_get(rootJ, "enabledNotes"), note, json_boolean(!enabled[note]));
 	m->dataFromJson(rootJ);
 	json_decref(rootJ);
-	history::ModuleChange* h = new history::ModuleChange;
-	h->name = "change scale";
-	h->moduleId = m->id;
-	h->oldModuleJ = oldJ;
-	h->newModuleJ = m->toJson();
-	APP->history->push(h);
 }
 
 // A latching button: one that stays pressed when clicked, until clicked
