@@ -8,6 +8,8 @@
 //   Tab / Shift+Tab             next / previous control, input or output, in panel order
 //   Ctrl+Tab / Ctrl+Shift+Tab   first control of the next / previous module
 //   Ctrl+Page Up / Ctrl+Page Down   the module in the row above / below
+//   F7 / Shift+F7               next / previous input of the focused module
+//   F8 / Shift+F8               next / previous output of the focused module
 //   Ctrl+G                      go to a module by column and row, such as 3, 2
 //   Up / Down                   change the focused knob by a small step
 //   Page Up / Page Down         change it by a large step
@@ -1902,6 +1904,44 @@ void moveItem(int dir) {
 		}
 	}
 	announce(nothingToVisit());
+}
+
+// Move focus to the next or previous input, or output, of the focused
+// module, in panel order. It stops at the last one rather than going round.
+void movePort(ItemKind kind, int dir) {
+	auto now = S.items.find(S.focusId);
+	auto it = std::find(S.order.begin(), S.order.end(), S.focusId);
+	if (now == S.items.end() || it == S.order.end())
+		return;
+	const char* name = kindName(kind);
+	// While a cable is started, only ports it can connect to, as with Tab
+	if (S.cableStart && kind != cableTargetKind()) {
+		announce(string::f("This cable can only connect to an %s. Press Escape to cancel the cable.", kindName(cableTargetKind())));
+		return;
+	}
+	int64_t moduleId = now->second.moduleId;
+	bool any = false;
+	for (accesskit_node_id id : S.order) {
+		const Item& item = S.items[id];
+		if (item.moduleId == moduleId && item.kind == kind)
+			any = true;
+	}
+	if (!any) {
+		announce(string::f("No %ss on this module", name));
+		return;
+	}
+	int n = (int) S.order.size();
+	for (int i = (int) (it - S.order.begin()) + dir; i >= 0 && i < n; i += dir) {
+		const Item& item = S.items[S.order[i]];
+		if (item.moduleId == moduleId && item.kind == kind) {
+			setFocus(S.order[i]);
+			return;
+		}
+	}
+	if (now->second.kind == kind)
+		announce(string::f("%s %s", dir > 0 ? "Last" : "First", name));
+	else
+		announce(string::f("No %ss %s this", name, dir > 0 ? "after" : "before"));
 }
 
 // Move focus to the first item of the next or previous module that has one
@@ -5333,6 +5373,14 @@ bool onKey(int key, int mods) {
 	// F5 and F6, which neither Rack nor screen readers use.
 	case GLFW_KEY_F6: return !anyCtrl && adjust(1, shift ? 4 : 3);
 	case GLFW_KEY_F5: return !anyCtrl && adjust(-1, shift ? 4 : 3);
+	// The next or previous input or output of the module. Letter keys play
+	// notes on Rack's QWERTY MIDI keyboard, so these are on F7 and F8.
+	case GLFW_KEY_F7:
+	case GLFW_KEY_F8:
+		if (anyCtrl || !onItem)
+			return false;
+		movePort(key == GLFW_KEY_F7 ? KIND_INPUT : KIND_OUTPUT, shift ? -1 : 1);
+		return true;
 	case GLFW_KEY_HOME: return !anyCtrl && adjust(-1, 2);
 	case GLFW_KEY_END: return !anyCtrl && adjust(1, 2);
 	case GLFW_KEY_SPACE:
@@ -5516,6 +5564,9 @@ void checkPatchChange() {
 		else {
 			// No modules to move to: speak it a moment later on its own
 			refresh();
+			// after "Rack Access on", if that is still waiting
+			if (!S.delayedAnnouncement.empty())
+				message = S.delayedAnnouncement + " " + message;
 			S.delayedAnnouncement = message;
 			S.delayedAnnouncementTime = system::getTime() + 0.5;
 		}
@@ -5758,7 +5809,11 @@ bool attach() {
 	}
 	ticker = new Ticker;
 	APP->scene->addChild(ticker);
-	announce("Rack Access on. Tab moves between controls. Control+Tab moves between modules. F10 opens Rack's menus.");
+	refresh();
+	// A moment later, as the screen reader reading Rack's window can cover it,
+	// such as after Rack restarts itself
+	S.delayedAnnouncement = "Rack Access on. Tab moves between controls. Control+Tab moves between modules. F10 opens Rack's menus.";
+	S.delayedAnnouncementTime = system::getTime() + 0.5;
 	INFO("Rack Access: turned on");
 	return true;
 }

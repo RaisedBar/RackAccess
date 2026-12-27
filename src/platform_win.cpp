@@ -105,6 +105,8 @@ int glfwKeyFor(WPARAM vk) {
 	case VK_F4: return GLFW_KEY_F4;
 	case VK_F5: return GLFW_KEY_F5;
 	case VK_F6: return GLFW_KEY_F6;
+	case VK_F7: return GLFW_KEY_F7;
+	case VK_F8: return GLFW_KEY_F8;
 	case VK_F10: return GLFW_KEY_F10;
 	case VK_DELETE: return GLFW_KEY_DELETE;
 	case VK_BACK: return GLFW_KEY_BACKSPACE;

@@ -86,6 +86,7 @@ Moving around:
 
 - Tab and Shift+Tab: next or previous control, text box, input or output, in the order they appear on the panel.
 - Control+Tab and Control+Shift+Tab: the next or previous module.
+- F7 and Shift+F7: the next or previous input of the module you are on. F8 and Shift+F8: the next or previous output. They skip knobs, switches and other controls, and stay within the module, saying "Last input" or "First input" at the ends. While you are connecting a cable, they stop only at ports it can connect to. (On a Mac, you may need to add the fn key.)
 - A module with no knobs, switches, ports or text boxes, such as Blank, has a single "Module menu" button instead, so Tab still reaches it. Enter on it opens the module's menu.
 
 Changing values:
