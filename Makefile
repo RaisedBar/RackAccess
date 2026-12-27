@@ -38,7 +38,7 @@ ifeq ($(RACKACCESS_FILELOG), 1)
 	FLAGS += -DRACKACCESS_FILELOG
 endif
 
-SOURCES += src/plugin.cpp src/Access.cpp
+SOURCES += src/plugin.cpp src/Access.cpp src/lights.cpp
 DISTRIBUTABLES += res LICENSE.txt README.md
 
 include $(RACK_DIR)/arch.mk

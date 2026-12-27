@@ -96,6 +96,9 @@ Changing values:
 - Home and End: set it to its minimum or maximum.
 - Enter or Space on a knob, or F2: type an exact value.
 - Enter or Space on a switch: move it to its next position. On a button: press it.
+- Shift+Space on a button: a long press, which holds the button down for just over a second, for buttons that do something else when held. On Audible Instruments' Segment Generator, for example, a long press of a stage's type button makes that stage loop, and its light flashes. After about three seconds Rack Access says that it is flashing.
+- Controls a module has hidden are skipped. If pressing a button makes a different knob appear, as the Mode button of Audible Instruments' Texture Synthesizer does, Rack Access says the new knob's name and value.
+- Many buttons have a light that shows a setting. Rack Access says what the light shows, such as "Green" or "Off", when you reach the button and again after you press it. Where the button moves along a row or column of lights, it says which one is lit, as in "Green, light 3 of 8", counting from the top or left. A light that flashes steadily says "flashing". Where it isn't clear which light belongs to a button, or the light shows a sound level, only the press is spoken.
 - Buttons that stay pressed until pressed again, such as the mute buttons of Fundamental's Mutes, are toggle buttons: they say "pressed" or "not pressed", and Enter or Space switches them.
 - The 12 keys of Fundamental's Quantizer, which choose the notes of its scale, are toggle buttons too. Tab reaches them from C up to B, before the Pre-offset knob. As when clicking them in Rack, Control+Z doesn't undo a change to them; press the key again instead.
 - Delete or Backspace: reset the control to its default value.
@@ -160,6 +163,10 @@ Rack:
 - Control+Shift+F3: hear how much of the CPU Rack's engine is using, as an average and a peak percentage, the same figures as Rack's menu bar.
 - F3: show or hide CPU meters on every module's panel, as in Rack, for a sighted helper. Rack Access says which. Rack does not let plugins read each module's meter, so only the total can be spoken.
 - Rack's other shortcuts, such as Control+O to open a patch and Control+S to save, work as usual.
+
+## Why only a light's colour is spoken
+
+Rack Access says what the light beside a button shows, such as Green, Off or Green, flashing, and not what that setting means. This is deliberate. Rack Access aims to give you the same information as someone looking at the panel, and they see only the light too. They learn what each colour means from the module's manual, and so can you: Rack Access doesn't add meanings of its own, which could be wrong or go out of date when a module changes. Some modules also name their settings in their own menu, which Control+Enter opens.
 
 ## Getting sound out
 

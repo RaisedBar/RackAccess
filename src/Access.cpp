@@ -12,6 +12,7 @@
 //   Up / Down                   change the focused knob by a small step
 //   Page Up / Page Down         change it by a large step
 //   Home / End                  set it to its minimum / maximum
+//   Shift+Space                 long press: hold a button down for just over a second
 //   Space or Enter              press a button, step a switch, or type a knob's value;
 //                               on an input or output, start a cable, or connect
 //                               the cable you started
@@ -89,6 +90,7 @@
 #include <library.hpp>
 
 #include "platform.hpp"
+#include "lights.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -141,6 +143,9 @@ struct NodeDesc {
 	// has no value.
 	int toggled = -1;
 	std::string stateText;
+	// The value is what a button's light shows, which can change by itself,
+	// so a change is spoken only after a press (see checkPressedLight)
+	bool quietValue = false;
 	bool hasBounds = false;
 	double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
 	std::vector<accesskit_node_id> children;
@@ -267,6 +272,21 @@ struct State {
 	// Momentary button waiting to be released
 	accesskit_node_id pendingRelease = 0;
 	double releaseTime = 0;
+	// It is a long press (Shift+Space)
+	bool longPress = false;
+	// What the lights of buttons show, and the button just pressed, whose
+	// light is spoken once it has settled
+	LightWatcher lights;
+	accesskit_node_id lightPressed = 0;
+	std::string lightBefore;
+	// What was said after the press, and whether anything has been yet: a
+	// light that turns out to be flashing is spoken again
+	bool lightSaid = false;
+	std::string lightSaidText;
+	double pressReleased = 0;
+	// The module's showing controls before the press, to notice when the
+	// button swaps one for another
+	std::set<int> shownBefore;
 	double lastPoll = 0;
 
 	// What was typed into the Library menu's sign-in boxes. Rack builds
@@ -740,6 +760,23 @@ bool isLatch(app::ParamWidget* pw) {
 	app::SvgSwitch* sw = dynamic_cast<app::SvgSwitch*>(pw);
 	engine::ParamQuantity* pq = pw ? pw->getParamQuantity() : NULL;
 	return sw && sw->latch && !sw->momentary && pq && pq->getMaxValue() - pq->getMinValue() == 1.f;
+}
+
+// Whether a widget on a module is showing: neither it nor anything it is in
+// is hidden
+bool isShown(widget::Widget* w, ModuleWidget* mw) {
+	for (; w && w != mw; w = w->parent)
+		if (!w->visible)
+			return false;
+	return true;
+}
+
+std::set<int> shownParams(ModuleWidget* mw) {
+	std::set<int> out;
+	for (ParamWidget* pw : mw->getParams())
+		if (isShown(pw, mw))
+			out.insert(pw->paramId);
+	return out;
 }
 
 // --- MIDI-Map's slots ---
@@ -1285,7 +1322,9 @@ void describe() {
 		std::vector<Entry> entries;
 		for (ParamWidget* pw : mw->getParams()) {
 			engine::ParamQuantity* pq = pw->getParamQuantity();
-			if (!pq)
+			// Skip controls the module has hidden, such as the three of
+			// Clouds' four Blend knobs that aren't in use
+			if (!pq || !isShown(pw, mw))
 				continue;
 			Entry e;
 			NodeDesc& n = e.node;
@@ -1305,6 +1344,14 @@ void describe() {
 					n.description = "Press Enter, then move to a knob, switch or button of another module and press Enter on it. Delete unmaps.";
 					if (!platformReadsTextValue)
 						n.description = n.value + ". " + n.description;
+				}
+				else {
+					// What its light shows, such as "Green", if it has one
+					n.value = S.lights.text(mid, pw->paramId);
+					n.quietValue = true;
+					n.valueInLabel = platformReadsValueFirst();
+					if (!platformReadsTextValue && !n.value.empty())
+						n.description = n.description.empty() ? n.value : n.value + ". " + n.description;
 				}
 			}
 			else if (isLatch(pw)) {
@@ -1557,9 +1604,31 @@ void describe() {
 		S.items.swap(items);
 	}
 
-	// Keep focus on something that still exists
-	if (S.focusId != ROOT_ID && !S.items.count(S.focusId))
-		S.focusId = S.order.empty() ? ROOT_ID : S.order[0];
+	// Keep focus on something that still exists. If the module has hidden the
+	// focused control, use the one nearest to it, which has often taken its
+	// place, such as Plaits' LPG response knob for its Timbre knob.
+	if (S.focusId != ROOT_ID && !S.items.count(S.focusId)) {
+		accesskit_node_id next = S.order.empty() ? ROOT_ID : S.order[0];
+		auto was = items.find(S.focusId);
+		ModuleWidget* mw = was == items.end() ? NULL : APP->scene->rack->getModule(was->second.moduleId);
+		ParamWidget* hidden = mw && was->second.kind == KIND_PARAM ? mw->getParam(was->second.index) : NULL;
+		if (hidden) {
+			math::Vec from = hidden->getRelativeOffset(hidden->box.size.div(2), mw);
+			float best = INFINITY;
+			for (accesskit_node_id id : S.order) {
+				const Item& item = S.items[id];
+				ParamWidget* pw = item.moduleId == was->second.moduleId && item.kind == KIND_PARAM ? mw->getParam(item.index) : NULL;
+				if (!pw)
+					continue;
+				float d = pw->getRelativeOffset(pw->box.size.div(2), mw).minus(from).norm();
+				if (d < best) {
+					best = d;
+					next = id;
+				}
+			}
+		}
+		S.focusId = next;
+	}
 }
 
 accesskit_node* makeNode(const NodeDesc& d) {
@@ -1709,7 +1778,7 @@ std::string focusedValue() {
 	// spoken
 	for (const NodeDesc& d : S.nodes)
 		if (d.id == S.focusId)
-			return d.value.empty() ? d.stateText : d.value;
+			return d.quietValue ? "" : d.value.empty() ? d.stateText : d.value;
 	return "";
 }
 
@@ -2538,10 +2607,33 @@ void checkCellLearning() {
 	announce(cellLabel(mw, index) + " set to " + cellValue(mw, c) + ".");
 }
 
+// Let go of the button being pressed, as letting go of the mouse does
+void releaseButton() {
+	accesskit_node_id released = S.pendingRelease;
+	// Clear it first: the release may open a dialog, which runs other code
+	// before returning
+	S.pendingRelease = 0;
+	S.longPress = false;
+	auto it = S.items.find(released);
+	app::ParamWidget* pw = NULL;
+	if (it == S.items.end() || !paramFor(it->second, &pw) || !pw)
+		return;
+	int64_t mid = it->second.moduleId;
+	int index = it->second.index;
+	S.lightPressed = released;
+	S.pressReleased = system::getTime();
+	S.lightBefore = S.lights.text(mid, index);
+	S.lightSaid = false;
+	S.lights.reset(mid, index);
+	event::DragEnd e;
+	e.button = GLFW_MOUSE_BUTTON_LEFT;
+	pw->onDragEnd(e);
+}
+
 // Space or Enter, or a screen reader's "click"
 void moduleMenu();
 
-void activate() {
+void activate(bool longPress = false) {
 	auto it = S.items.find(S.focusId);
 	if (it == S.items.end())
 		return;
@@ -2611,12 +2703,28 @@ void activate() {
 		// handlers, such as Lomas Advanced Sampler's Open folder button,
 		// which opens its file dialog on release, so send the button the
 		// same events as a click instead of only setting its value.
+		if (S.pendingRelease) {
+			// One still held, such as by a long press: let go of it first
+			accesskit_node_id focus = S.focusId;
+			releaseButton();
+			// Letting go can do anything, even remove the module
+			if (S.focusId != focus || paramFor(item, &pw) != pq)
+				return;
+			sw = dynamic_cast<app::Switch*>(pw);
+		}
+		S.shownBefore.clear();
+		if (ModuleWidget* mw = APP->scene->rack->getModule(item.moduleId))
+			S.shownBefore = shownParams(mw);
 		event::DragStart e;
 		e.button = GLFW_MOUSE_BUTTON_LEFT;
 		sw->onDragStart(e);
 		S.pendingRelease = S.focusId;
-		S.releaseTime = system::getTime() + 0.05;
-		announce(pq->getLabel() + " pressed");
+		S.lightPressed = 0;
+		// Buttons with a long press, such as Stages' type buttons, take
+		// a second to notice one
+		S.longPress = longPress;
+		S.releaseTime = system::getTime() + (longPress ? 1.2 : 0.05);
+		announce(pq->getLabel() + (longPress ? " long press" : " pressed"));
 		return;
 	}
 	// Step a switch to its next position, wrapping
@@ -2625,6 +2733,20 @@ void activate() {
 		next = pq->getMinValue();
 	setParam(item, pq, next);
 	refresh();
+}
+
+// Shift+Space: hold the focused button down for just over a second, for
+// those that do something else on a long press
+void longPressFocused() {
+	auto it = S.items.find(S.focusId);
+	app::ParamWidget* pw = NULL;
+	if (it != S.items.end())
+		paramFor(it->second, &pw);
+	app::Switch* sw = dynamic_cast<app::Switch*>(pw);
+	if (sw && sw->momentary && !isMicroMapButton(pw))
+		activate(true);
+	else
+		announce("Only buttons that spring back have a long press.");
 }
 
 // --- Module actions ---
@@ -4925,6 +5047,7 @@ void paramMenu(engine::ParamQuantity* pq, app::ParamWidget* pw) {
 	app::Switch* sw = dynamic_cast<app::Switch*>(pw);
 	if (sw && sw->momentary) {
 		m.push_back(menuItem("Press", "Space", []() { activate(); }));
+		m.push_back(menuItem("Long press", "Shift+Space", []() { longPressFocused(); }));
 	}
 	else if (isLatch(pw)) {
 		bool pressed = pq->getValue() > pq->getMinValue();
@@ -5224,9 +5347,15 @@ bool onKey(int key, int mods) {
 				takeCable(-1, false);
 			return true;
 		}
-		if (anyCtrl || shift || !onItem)
+		if (anyCtrl || !onItem || (shift && key != GLFW_KEY_SPACE))
 			return false;
-		activate();
+		// Space repeating during a long press, perhaps with Shift let go
+		if (key == GLFW_KEY_SPACE && S.pendingRelease && S.longPress)
+			return true;
+		if (shift)
+			longPressFocused();
+		else
+			activate();
 		return true;
 	case GLFW_KEY_F2:
 		if (anyCtrl || shift || !onItem)
@@ -5505,26 +5634,81 @@ void followMouse() {
 	}
 }
 
+// Look at the lights of every module's buttons
+void watchLights(double now) {
+	for (ModuleWidget* mw : APP->scene->rack->getModules())
+		S.lights.sample(mw, now);
+	S.lights.prune(now);
+}
+
+// The control a button's press has made appear, such as the next Blend knob
+// after Clouds' Mode button: its name and value. Empty if none has, or
+// several have, as when a button turns a page of controls.
+std::string appearedControl(const Item& button) {
+	ModuleWidget* mw = APP->scene->rack->getModule(button.moduleId);
+	if (!mw)
+		return "";
+	std::string out;
+	int count = 0;
+	for (ParamWidget* pw : mw->getParams()) {
+		engine::ParamQuantity* pq = pw->getParamQuantity();
+		if (!pq || !isShown(pw, mw) || S.shownBefore.count(pw->paramId))
+			continue;
+		out = pq->getLabel() + ", " + pq->getDisplayValueString() + pq->getUnit();
+		count++;
+	}
+	return count == 1 ? out : "";
+}
+
+// After a button is pressed, say what its light shows, even if that hasn't
+// changed, and any control that has appeared. A light we can't be sure of is
+// not mentioned. It takes about three seconds to tell that a light has begun
+// to flash, so keep watching, and say so then.
+void checkPressedLight(double now) {
+	if (!S.lightPressed)
+		return;
+	auto it = S.items.find(S.lightPressed);
+	double since = now - S.pressReleased;
+	if (it == S.items.end() || S.focusId != S.lightPressed || since > 5) {
+		S.lightPressed = 0;
+		return;
+	}
+	const Item item = it->second;
+	std::string text = S.lights.text(item.moduleId, item.index);
+	if (S.lightSaid) {
+		bool flashing = text.find("flashing") != std::string::npos;
+		bool saidFlashing = S.lightSaidText.find("flashing") != std::string::npos;
+		if (!text.empty() && flashing != saidFlashing) {
+			S.lightPressed = 0;
+			if (platformReadsTextValue)
+				announce(text);
+		}
+		return;
+	}
+	// Give the module time to act and Rack time to show it
+	if (since < 0.2 || (since < 2 && !S.lights.settled(item.moduleId, item.index)))
+		return;
+	S.lightSaid = true;
+	S.lightSaidText = text;
+	// Where values go in the description (Linux), the screen reader speaks
+	// a change itself
+	if (!platformReadsTextValue && text != S.lightBefore)
+		text = "";
+	std::string appeared = appearedControl(item);
+	if (!appeared.empty())
+		text += (text.empty() ? "" : ". ") + appeared;
+	if (!text.empty())
+		announce(text);
+}
+
 void poll() {
 	if (!S.attached)
 		return;
 	runActions();
 	followMouse();
 	double now = system::getTime();
-	if (S.pendingRelease && now >= S.releaseTime) {
-		auto it = S.items.find(S.pendingRelease);
-		// Clear it first: the release may open a dialog, which runs other
-		// code before returning
-		S.pendingRelease = 0;
-		if (it != S.items.end()) {
-			app::ParamWidget* pw = NULL;
-			if (paramFor(it->second, &pw) && pw) {
-				event::DragEnd e;
-				e.button = GLFW_MOUSE_BUTTON_LEFT;
-				pw->onDragEnd(e);
-			}
-		}
-	}
+	if (S.pendingRelease && now >= S.releaseTime)
+		releaseButton();
 	watchLogin(now);
 	if (!S.delayedAnnouncement.empty() && now >= S.delayedAnnouncementTime) {
 		std::string text = S.delayedAnnouncement;
@@ -5540,6 +5724,8 @@ void poll() {
 	checkCatModuleLearning();
 	checkMicroLearning();
 	checkCellLearning();
+	watchLights(now);
+	checkPressedLight(now);
 	refresh();
 }
 
@@ -5562,6 +5748,7 @@ bool attach() {
 	markModules();
 	S.hadModules = !APP->scene->rack->getModules().empty();
 	loadNames();
+	watchLights(system::getTime());
 	describe();
 	S.focusId = S.order.empty() ? ROOT_ID : S.order[0];
 	S.attached = true;
