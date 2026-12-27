@@ -23,6 +23,7 @@
 #endif
 #include <windows.h>
 #include <commctrl.h>
+#include <algorithm>
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
 
@@ -41,6 +42,9 @@ const UINT_PTR SUBCLASS_ID = 0x4A11;
 HWND hwnd = NULL;
 accesskit_windows_adapter* adapter = NULL;
 HHOOK startupHook = NULL;
+// When a screen reader last had reason to ask about Rack's window: the tree
+// was sent, the window gained or lost focus, or it asked something
+double lastActivity = 0;
 // Our menu is about to open (see WM_INITMENUPOPUP)
 bool menuOpening = false;
 // While our menu is open: its commands, the highlighted command (from
@@ -133,6 +137,7 @@ LRESULT CALLBACK subclassProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
 	runGuarded("the window procedure", [&]() {
 		switch (msg) {
 		case WM_GETOBJECT:
+			lastActivity = system::getTime();
 			if (adapter) {
 				accesskit_opt_lresult r = accesskit_windows_adapter_handle_wm_getobject(adapter, wp, lp, buildFullTree, NULL);
 				if (r.has_value) {
@@ -143,6 +148,7 @@ LRESULT CALLBACK subclassProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
 			break;
 		case WM_SETFOCUS:
 		case WM_KILLFOCUS:
+			lastActivity = system::getTime();
 			if (adapter)
 				raise(accesskit_windows_adapter_update_window_focus_state(adapter, msg == WM_SETFOCUS));
 			break;
@@ -559,11 +565,46 @@ void platformDetach() {
 }
 
 void platformUpdateTree() {
-	if (adapter)
+	if (adapter) {
 		raise(accesskit_windows_adapter_update_if_active(adapter, buildIncrementalTree, NULL));
+		lastActivity = system::getTime();
+	}
 }
 
-void platformServiceRequests() {}
+// UI Automation answers most questions on its own threads, but some, such
+// as what a module's parent is, need Rack's window to answer messages, and
+// Rack only does that once a frame (in glfwPollEvents). Each such question
+// takes several messages, so several frames. For a while after anything that
+// sets a screen reader asking, answer here for most of each frame, in time
+// Rack would otherwise spend asleep waiting for the next one, as the Mac's
+// platformServiceRequests does. Only messages sent directly to the window
+// are answered. Keys and mouse events stay queued for GLFW, and end the
+// wait, so they are handled sooner rather than later.
+void platformServiceRequests() {
+	if (!adapter)
+		return;
+	const double ACTIVE = 2.0; // seconds after activity to keep answering
+	double now = system::getTime();
+	if (now - lastActivity > ACTIVE)
+		return;
+	// Most of a frame at Rack's frame rate, and at most 12 ms
+	double frame = settings::frameRateLimit > 0 ? 1.0 / settings::frameRateLimit : 1.0 / 60;
+	double end = now + std::min(0.012, frame * 0.7);
+	while (true) {
+		DWORD left = (DWORD) std::max(0.0, (end - system::getTime()) * 1000);
+		if (left == 0)
+			break;
+		DWORD woke = MsgWaitForMultipleObjectsEx(0, NULL, left, QS_SENDMESSAGE | QS_INPUT, MWMO_INPUTAVAILABLE);
+		if (woke != WAIT_OBJECT_0)
+			break;
+		// Answers waiting sent messages, and takes nothing from the queue
+		MSG m;
+		PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+		// Answering may have closed the window
+		if (!adapter || HIWORD(GetQueueStatus(QS_INPUT)))
+			break;
+	}
+}
 
 bool platformReadsGroupNames() {
 	return true;
