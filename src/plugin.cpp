@@ -9,6 +9,7 @@ using namespace rack;
 
 extern Model* modelAccess;
 void accessInit();
+void accessShutdown();
 void accessSettingsTick();
 json_t* accessSettingsToJson();
 void accessSettingsFromJson(json_t* rootJ);
@@ -63,6 +64,13 @@ void init(Plugin* p) {
 	// Watch for Rack's window, to turn on when a screen reader is running
 	accessInit();
 	INFO("Rack Access: init() finished");
+}
+
+// Rack calls this just before it unloads the plugin, when it closes and when
+// it restarts itself after updating plugins or changing language
+void destroy() {
+	accessShutdown();
+	INFO("Rack Access: destroy() finished");
 }
 
 // Rack calls this on its main thread whenever it saves its settings, about

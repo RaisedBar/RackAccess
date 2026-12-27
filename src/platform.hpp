@@ -73,6 +73,13 @@ extern const bool platformReadsTextValue;
 // watching for Rack's window, to turn on by itself
 void platformInit();
 
+// Called from the plugin's destroy(), after accessibility is off, just
+// before Rack unloads the plugin. Rack does this not only as it closes: to
+// restart after updating plugins or changing language, it unloads every
+// plugin and starts again in the same process. So nothing may be left that
+// could call the plugin's code.
+void platformShutdown();
+
 // Connects AccessKit, keys and window focus to Rack's window. Returns false
 // if it couldn't, after logging why.
 bool platformAttach();

@@ -35,6 +35,7 @@ namespace {
 
 // From uiautomationcoreapi.h, which does not compile on its own under MinGW.
 const long UIA_ROOT_OBJECT_ID = -25;
+extern "C" HRESULT WINAPI UiaDisconnectAllProviders(void);
 const UINT_PTR SUBCLASS_ID = 0x4A11;
 
 HWND hwnd = NULL;
@@ -506,6 +507,17 @@ void platformInit() {
 	startupHook = SetWindowsHookExW(WH_GETMESSAGE, startupHookProc, NULL, GetCurrentThreadId());
 	if (!startupHook)
 		WARN("Rack Access: could not watch for Rack's window (Windows error %lu). Add the Access module to turn accessibility on.", GetLastError());
+}
+
+void platformShutdown() {
+	// Left in place, the hook would call an address that no longer holds our
+	// code, and Rack would crash as it restarts
+	if (startupHook)
+		UnhookWindowsHookEx(startupHook);
+	startupHook = NULL;
+	// Screen readers can still hold parts of the tree, which are AccessKit's
+	// objects in this library: have UI Automation let go of them
+	UiaDisconnectAllProviders();
 }
 
 bool platformAttach() {

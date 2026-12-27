@@ -320,7 +320,20 @@ void removeMenuBar() {
 	closedMenus = nil;
 }
 
+void removeObserver() {
+	if (!observer)
+		return;
+	CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
+	CFRelease(observer);
+	observer = NULL;
+}
+
 } // namespace
+
+// The observer is still there if accessibility never turned on
+void platformShutdown() {
+	removeObserver();
+}
 
 void platformInit() {
 	observer = CFRunLoopObserverCreate(kCFAllocatorDefault, kCFRunLoopAllActivities, true, 0, observerCallback, NULL);
@@ -359,11 +372,7 @@ bool platformAttach() {
 #if !__has_feature(objc_arc)
 	[keyMonitor retain];
 #endif
-	if (observer) {
-		CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
-		CFRelease(observer);
-		observer = NULL;
-	}
+	removeObserver();
 	return true;
 }
 

@@ -289,6 +289,11 @@ void platformInit() {
 	// Nothing to set up: see settingsToJson in plugin.cpp
 }
 
+void platformShutdown() {
+	// AccessKit's AT-SPI thread never ends, so on Linux the Makefile links
+	// the plugin to stay in memory when Rack unloads it (-z nodelete)
+}
+
 bool platformAttach() {
 	adapter = accesskit_unix_adapter_new(onActivate, NULL, onAction, NULL, onDeactivate, NULL);
 	if (!adapter) {

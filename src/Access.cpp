@@ -5510,6 +5510,13 @@ void accessInit() {
 	rackaccess::runGuarded("start-up", []() { rackaccess::platformInit(); });
 }
 
+// Called from the plugin's destroy(), just before Rack unloads the plugin.
+// Accessibility is normally off by now, as Rack's window has closed.
+void accessShutdown() {
+	rackaccess::runGuarded("shutdown", []() { rackaccess::detach(); });
+	rackaccess::runGuarded("shutdown", []() { rackaccess::platformShutdown(); });
+}
+
 // Called when Rack saves its settings, about every 15 seconds, on its main
 // thread. Linux has no earlier way to notice Rack's window is ready; on
 // Windows and macOS it is a fallback.

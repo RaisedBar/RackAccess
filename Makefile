@@ -56,6 +56,9 @@ ifdef ARCH_LIN
 	endif
 	AK_LIB := $(AK)/lib/linux/x86_64/static/libaccesskit.a
 	LDFLAGS += -lpthread -ldl -lm -lrt
+	# AccessKit's AT-SPI thread never ends, so the library must stay in
+	# memory when Rack unloads its plugins to restart itself
+	LDFLAGS += -Wl,-z,nodelete
 endif
 
 ifdef ARCH_MAC
