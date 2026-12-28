@@ -93,6 +93,7 @@
 
 #include "platform.hpp"
 #include "lights.hpp"
+#include "settle.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -213,6 +214,9 @@ struct State {
 	// themselves): Space, Enter, reset, undo, the mouse, MIDI mapping.
 	accesskit_node_id lastFocusId = 0;
 	std::string lastFocusValue;
+	// Holds back that value while something else keeps changing it, until it
+	// has settled
+	ValueSettler settler;
 	// A control whose name starts with its module's name, because focus
 	// came to it from another module and the screen reader doesn't read
 	// group names (VoiceOver)
@@ -1804,7 +1808,31 @@ void noteFocusModule() {
 		S.moduleNameOn = S.focusId;
 }
 
-void refresh() {
+// Leave the focused control as the screen reader has it. Screen readers read a
+// focused control's value by themselves when it changes, so it is not enough
+// to say nothing.
+void keepSentFocus() {
+	std::lock_guard<std::recursive_mutex> lock(treeMutex);
+	auto it = S.sent.find(S.focusId);
+	if (it == S.sent.end())
+		return;
+	for (NodeDesc& d : S.nodes) {
+		if (d.id != S.focusId)
+			continue;
+		d.value = it->second.value;
+		d.valuePrefix = it->second.valuePrefix;
+		d.valueSuffix = it->second.valueSuffix;
+		d.description = it->second.description;
+		d.num = it->second.num;
+		d.toggled = it->second.toggled;
+		d.stateText = it->second.stateText;
+	}
+}
+
+// polled: called because time has passed, not because of a key, the mouse or
+// a menu. A value that has changed since was changed by something else, such
+// as a MIDI controller, and waits until it has settled.
+void refresh(bool polled = false) {
 	if (S.focusId != S.rowFocus)
 		S.rowFocus = 0;
 	if (!S.attached)
@@ -1817,6 +1845,16 @@ void refresh() {
 		return;
 	}
 	std::string value = focusedValue();
+	if (polled && S.focusId == S.lastFocusId && !S.mouseDragging && !S.quietValueChange && system::getTime() >= S.quietUntil) {
+		if (S.settler.hold(value, S.lastFocusValue, system::getTime())) {
+			keepSentFocus();
+			pushTree();
+			return;
+		}
+	}
+	else {
+		S.settler.reset();
+	}
 	// Once the value changes, the module's name in front of it has been
 	// heard, and the screen reader should read only the new value
 	if ((S.moduleNameOn || S.mappingOn) && S.focusId == S.lastFocusId && value != S.lastFocusValue) {
@@ -1849,6 +1887,7 @@ void announce(const std::string& text) {
 	describe();
 	S.lastFocusId = S.focusId;
 	S.lastFocusValue = focusedValue();
+	S.settler.reset();
 	setAnnouncement(text);
 	pushTree();
 }
@@ -5777,7 +5816,7 @@ void poll() {
 	checkCellLearning();
 	watchLights(now);
 	checkPressedLight(now);
-	refresh();
+	refresh(true);
 }
 
 // An invisible widget in Rack's scene, so polling runs every frame on Rack's
