@@ -40,6 +40,7 @@ using namespace rack;
 namespace rackaccess {
 
 const bool platformReadsTextValue = false;
+const bool platformSelectorIsComboBox = false;
 namespace {
 
 accesskit_unix_adapter* adapter = NULL;
@@ -337,6 +338,18 @@ bool platformReadsValueFirst() {
 	return false;
 }
 
+bool platformReadsButtonChanges() {
+	return false;
+}
+
+bool platformAsioDrivers(std::vector<std::string>& names) {
+	return false;
+}
+
+std::string platformDefaultAudioOutput() {
+	return "";
+}
+
 // Linda (github.com/getlinda/linda) runs as Python with linda.py as its
 // script, and its process keeps Python's name. "linda say" runs the same
 // script to speak one sentence and exit, so it doesn't count.
@@ -455,7 +468,7 @@ bool platformChooseModule(ModulePrompt& p) {
 		int code;
 		{
 			KeepFullScreen keep;
-			code = runZenity({"--entry", "--title=" + p.title, "--text=" + markupEscape("Search for a module, or leave this empty to list them all:"), "--entry-text=" + p.search}, out);
+			code = runZenity({"--entry", "--title=" + p.title, "--text=" + markupEscape("Search the " + p.many + ", or leave this empty to list them all:"), "--entry-text=" + p.search}, out);
 		}
 		if (code < 0) {
 			zenityMissing();
@@ -468,11 +481,11 @@ bool platformChooseModule(ModulePrompt& p) {
 		std::vector<std::string> texts;
 		p.filter(p.search, indices, texts);
 		if (indices.empty()) {
-			platformShowError("No modules match \"" + p.search + "\". Try another search.");
+			platformShowError("No " + p.many + " match \"" + p.search + "\". Try another search.");
 			continue;
 		}
-		std::string found = indices.size() == 1 ? "1 module found." : string::f("%d modules found.", (int) indices.size());
-		int i = chooseFromList(p.title, found + " Choose one to add. Escape goes back to the search.", "Module", texts);
+		std::string found = indices.size() == 1 ? "1 " + p.one + " found." : string::f("%d %s found.", (int) indices.size(), p.many.c_str());
+		int i = chooseFromList(p.title, found + " Choose one. Escape goes back to the search.", p.one == "module" ? "Module" : "Effect", texts);
 		if (i == -2) {
 			zenityMissing();
 			return false;

@@ -23,6 +23,7 @@
 #endif
 #include <windows.h>
 #include <commctrl.h>
+#include <mmdeviceapi.h>
 #include <algorithm>
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
@@ -32,6 +33,7 @@ using namespace rack;
 namespace rackaccess {
 
 const bool platformReadsTextValue = true;
+const bool platformSelectorIsComboBox = true;
 namespace {
 
 // From uiautomationcoreapi.h, which does not compile on its own under MinGW.
@@ -406,7 +408,9 @@ void fillBrowserList(HWND dlg, BrowserState& b) {
 	SendMessageW(list, WM_SETREDRAW, TRUE, 0);
 	InvalidateRect(list, NULL, TRUE);
 	std::string count = texts.size() == 1 ? "1 found" : string::f("%d found", (int) texts.size());
-	SetDlgItemTextW(dlg, ID_COUNT, widen("&Modules, " + count + ":").c_str());
+	std::string many = b.prompt->many;
+	many[0] = std::toupper(many[0]);
+	SetDlgItemTextW(dlg, ID_COUNT, widen("&" + many + ", " + count + ":").c_str());
 }
 
 // Control+F1 in the search box or the list, as in Rack's own browser
@@ -462,13 +466,13 @@ INT_PTR CALLBACK browserDialogProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
 			break;
 		}
 		case WM_APP_MANUAL: {
-			if (!b)
+			if (!b || !b->prompt->openManual)
 				break;
 			LRESULT sel = SendMessageW(GetDlgItem(dlg, ID_LIST), LB_GETCURSEL, 0, 0);
 			std::string message;
 			if (sel == LB_ERR || sel >= (LRESULT) b->indices.size())
 				message = "Choose a module from the list first, then press Control+F1 to open its user manual.";
-			else if (b->prompt->openManual)
+			else
 				message = b->prompt->openManual(b->indices[sel]);
 			if (!message.empty())
 				MessageBoxW(dlg, widen(message).c_str(), L"Rack Access", MB_OK | MB_ICONINFORMATION);
@@ -486,8 +490,8 @@ INT_PTR CALLBACK browserDialogProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
 				LRESULT sel = SendMessageW(GetDlgItem(dlg, ID_LIST), LB_GETCURSEL, 0, 0);
 				if (sel == LB_ERR || sel >= (LRESULT) b->indices.size()) {
 					showErrorIn(dlg, b->indices.empty()
-						? "No modules match the search. Change the search text, or press Escape to cancel."
-						: "Choose a module from the list, or press Escape to cancel.");
+						? "No " + b->prompt->many + " match the search. Change the search text, or press Escape to cancel."
+						: "Choose " + b->prompt->article + " " + b->prompt->one + " from the list, or press Escape to cancel.");
 					SetFocus(GetDlgItem(dlg, ID_SEARCH));
 				}
 				else {
@@ -620,6 +624,60 @@ bool platformReadsValueFirst() {
 	return false;
 }
 
+// With both running, say it, or JAWS would be silent
+bool platformReadsButtonChanges() {
+	return FindWindowW(L"wxWindowClassNR", L"NVDA") && !FindWindowW(L"JFWUI2", NULL);
+}
+
+bool platformAsioDrivers(std::vector<std::string>& names) {
+	HKEY list;
+	LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ASIO", 0, KEY_READ, &list);
+	// No list means no ASIO drivers
+	if (r == ERROR_FILE_NOT_FOUND)
+		return true;
+	if (r != ERROR_SUCCESS)
+		return false;
+	for (DWORD i = 0;; i++) {
+		wchar_t key[256];
+		DWORD len = 256;
+		r = RegEnumKeyExW(list, i, key, &len, NULL, NULL, NULL, NULL);
+		if (r != ERROR_SUCCESS)
+			break;
+		// Rack uses the description, or the key's name if there is none
+		wchar_t text[256];
+		DWORD size = sizeof(text);
+		if (RegGetValueW(list, key, L"Description", RRF_RT_REG_SZ, NULL, text, &size) == ERROR_SUCCESS)
+			names.push_back(string::UTF16toUTF8(text));
+		names.push_back(string::UTF16toUTF8(key));
+	}
+	RegCloseKey(list);
+	return r == ERROR_NO_MORE_ITEMS;
+}
+
+std::string platformDefaultAudioOutput() {
+	std::string name;
+	IMMDeviceEnumerator* devices = NULL;
+	if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), NULL, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**) &devices)))
+		return name;
+	IMMDevice* device = NULL;
+	if (SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender, eConsole, &device))) {
+		IPropertyStore* properties = NULL;
+		if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &properties))) {
+			// PKEY_Device_FriendlyName, the name Rack uses too
+			const PROPERTYKEY key = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
+			PROPVARIANT value;
+			PropVariantInit(&value);
+			if (SUCCEEDED(properties->GetValue(key, &value)) && value.vt == VT_LPWSTR && value.pwszVal)
+				name = string::UTF16toUTF8(value.pwszVal);
+			PropVariantClear(&value);
+			properties->Release();
+		}
+		device->Release();
+	}
+	devices->Release();
+	return name;
+}
+
 bool platformScreenReaderRunning() {
 	BOOL on = FALSE;
 	SystemParametersInfoW(SPI_GETSCREENREADER, 0, &on, 0);
@@ -708,7 +766,7 @@ bool platformChooseModule(ModulePrompt& p) {
 	t.item(ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 7, 18, 286, 14, ID_SEARCH, 0x0081, L"");
 	t.item(SS_LEFT, 7, 38, 286, 9, ID_COUNT, 0x0082, L"&Modules:");
 	t.item(LBS_NOTIFY | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_BORDER | WS_TABSTOP, 7, 49, 286, 142, ID_LIST, 0x0083, L"");
-	t.item(BS_DEFPUSHBUTTON | WS_TABSTOP, 189, 199, 50, 14, IDOK, 0x0080, L"Add");
+	t.item(BS_DEFPUSHBUTTON | WS_TABSTOP, 189, 199, 50, 14, IDOK, 0x0080, widen(p.okText).c_str());
 	t.item(BS_PUSHBUTTON | WS_TABSTOP, 243, 199, 50, 14, IDCANCEL, 0x0080, L"Cancel");
 	return runDialog(t.v, browserDialogProc, (LPARAM) &b) == IDOK && p.chosen >= 0;
 }

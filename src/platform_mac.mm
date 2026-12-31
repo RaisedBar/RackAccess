@@ -98,10 +98,10 @@ static NSString* ns(const std::string& s) {
 	// Through the menu, because addItemWithTitle: drops duplicate titles
 	for (const std::string& t : texts)
 		[[popup menu] addItemWithTitle:ns(t) action:nil keyEquivalent:@""];
-	std::string found = texts.size() == 1 ? "1 module found" : string::f("%d modules found", (int) texts.size());
-	[popup setAccessibilityLabel:ns("Modules, " + found)];
+	std::string found = texts.size() == 1 ? "1 " + prompt->one + " found" : string::f("%d %s found", (int) texts.size(), prompt->many.c_str());
+	[popup setAccessibilityLabel:ns(found)];
 	if (texts.empty()) {
-		[[popup menu] addItemWithTitle:@"No modules match the search" action:nil keyEquivalent:@""];
+		[[popup menu] addItemWithTitle:ns("No " + prompt->many + " match the search") action:nil keyEquivalent:@""];
 		[popup setEnabled:NO];
 	}
 	else {
@@ -130,6 +130,7 @@ static NSString* ns(const std::string& s) {
 namespace rackaccess {
 
 const bool platformReadsTextValue = true;
+const bool platformSelectorIsComboBox = false;
 namespace {
 
 accesskit_macos_subclassing_adapter* adapter = NULL;
@@ -438,6 +439,18 @@ bool platformReadsValueFirst() {
 	return true;
 }
 
+bool platformReadsButtonChanges() {
+	return false;
+}
+
+bool platformAsioDrivers(std::vector<std::string>& names) {
+	return false;
+}
+
+std::string platformDefaultAudioOutput() {
+	return "";
+}
+
 namespace {
 
 bool workspaceSaysVoiceOver() {
@@ -588,8 +601,8 @@ bool platformChooseModule(ModulePrompt& p) {
 		@autoreleasepool {
 			NSAlert* alert = RA_AUTORELEASE([[NSAlert alloc] init]);
 			[alert setMessageText:ns(p.title)];
-			[alert setInformativeText:@"Type to search, then choose a module from the list."];
-			[alert addButtonWithTitle:@"Add"];
+			[alert setInformativeText:ns("Type to search, then choose " + p.article + " " + p.one + " from the list.")];
+			[alert addButtonWithTitle:ns(p.okText)];
 			[alert addButtonWithTitle:@"Cancel"];
 
 			NSView* box = RA_AUTORELEASE([[NSView alloc] initWithFrame:NSMakeRect(0, 0, 400, 64)]);
@@ -626,7 +639,7 @@ bool platformChooseModule(ModulePrompt& p) {
 			return false;
 		if (!empty)
 			return true;
-		platformShowError("No modules match the search. Change the search text, or press Escape to cancel.");
+		platformShowError("No " + p.many + " match the search. Change the search text, or press Escape to cancel.");
 	}
 }
 

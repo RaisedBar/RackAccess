@@ -94,6 +94,7 @@
 #include "platform.hpp"
 #include "lights.hpp"
 #include "settle.hpp"
+#include "asioguard.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -103,6 +104,7 @@
 #include <mutex>
 #include <set>
 #include <tuple>
+#include <typeinfo>
 
 using namespace rack;
 
@@ -114,11 +116,12 @@ const accesskit_node_id ROOT_ID = 1;
 const accesskit_node_id ANNOUNCE_ID = 2;
 
 // KIND_TEXT_RUN is not an item: it only names the lines of a text box's text
-enum ItemKind { KIND_MODULE, KIND_PARAM, KIND_INPUT, KIND_OUTPUT, KIND_TEXT, KIND_TEXT_RUN, KIND_CELL, KIND_MAP_SLOT, KIND_NOTE };
+enum ItemKind { KIND_MODULE, KIND_PARAM, KIND_INPUT, KIND_OUTPUT, KIND_TEXT, KIND_TEXT_RUN, KIND_CELL, KIND_MAP_SLOT, KIND_NOTE, KIND_EFFECT };
 
 // Something the keyboard can focus: a knob, switch, button, input, output,
-// text box, a cell of a MIDI module (see gridCells), or a key of
-// Fundamental Quantizer's keyboard (see quantizerKeys).
+// text box, a cell of a MIDI module (see gridCells), a key of
+// Fundamental Quantizer's keyboard (see quantizerKeys), or the effect
+// selector of the Airwindows module (see effectSelector).
 struct Item {
 	ItemKind kind;
 	int64_t moduleId;
@@ -230,6 +233,10 @@ struct State {
 	// settings arrive a moment after it is made, which would otherwise be
 	// spoken over the message saying what happened
 	double quietUntil = 0;
+	// Until this time, a change of the focused value is the result of our own
+	// action, which the module takes a moment to carry out, so it is spoken
+	// at once instead of waiting to settle
+	double expectUntil = 0;
 
 	// Module names as spoken, numbered when several share a name
 	std::map<int64_t, std::string> moduleLabels;
@@ -542,6 +549,10 @@ bool speakCableColours = true;
 // KeyStep". Control+Shift+M turns it on and off; saved like the above.
 bool speakMappings = true;
 
+// Whether to speak where a mapped control stops when its controller, or
+// another module, moves it. Saved in Rack's settings.
+bool speakMappedChanges = true;
+
 // What a port is connected to: "connected to VCO Saw output, red cable"
 std::string describeConnections(PortWidget* pw) {
 	std::vector<std::string> ends;
@@ -758,6 +769,74 @@ void toggleQuantizerNote(ModuleWidget* mw, int note) {
 	json_decref(rootJ);
 }
 
+// --- The effect selector of the Airwindows module ---
+//
+// Airwin2Rack holds over 500 effects. The selector at the top of its panel
+// shows the current one; a click opens a menu of them all, and a small arrow
+// at each side steps to the one before or after. These are the module's own
+// widgets, drawn by itself, so they are known by the names of their types,
+// and used by clicking them. The effect's name is read from the module's
+// saved data. If a later version changes these, there is no selector to Tab
+// to, rather than a wrong one.
+
+bool isAirwindows(ModuleWidget* mw) {
+	return mw && mw->module && mw->model && mw->model->plugin && mw->model->plugin->slug == "Airwin2Rack"
+		&& mw->model->slug == "Airwin2Rack";
+}
+
+bool typeNamed(widget::Widget* w, const char* name) {
+	return std::string(typeid(*w).name()).find(name) != std::string::npos;
+}
+
+// The selector, and its arrows for the effect before and after, if asked for
+widget::Widget* effectSelector(ModuleWidget* mw, widget::Widget** before = NULL, widget::Widget** after = NULL) {
+	if (!isAirwindows(mw))
+		return NULL;
+	for (widget::Widget* c : mw->children) {
+		if (!typeNamed(c, "AWSelector"))
+			continue;
+		std::vector<widget::Widget*> arrows;
+		for (widget::Widget* a : c->children)
+			if (typeNamed(a, "AWJog"))
+				arrows.push_back(a);
+		if (arrows.size() == 2) {
+			bool ordered = arrows[0]->box.pos.x < arrows[1]->box.pos.x;
+			if (before)
+				*before = arrows[ordered ? 0 : 1];
+			if (after)
+				*after = arrows[ordered ? 1 : 0];
+		}
+		return c;
+	}
+	return NULL;
+}
+
+// The current effect, and whether the user has locked the choice, from the
+// module's saved data. False if it can't be read.
+bool currentEffect(engine::Module* m, std::string& name, bool& locked) {
+	json_t* rootJ = m->dataToJson();
+	if (!rootJ)
+		return false;
+	json_t* nameJ = json_object_get(rootJ, "airwindowSelectedFX");
+	bool ok = nameJ && json_string_value(nameJ);
+	if (ok)
+		name = json_string_value(nameJ);
+	locked = json_is_true(json_object_get(rootJ, "lockedType"));
+	json_decref(rootJ);
+	return ok;
+}
+
+bool isBogaudio(app::ParamWidget* pw) {
+	return pw && pw->module && pw->module->model && pw->module->model->plugin
+		&& pw->module->model->plugin->slug == "Bogaudio";
+}
+
+// The master mute and dim buttons of Bogaudio's mixers, which stay pressed
+// but aren't marked latch
+bool isBogaudioToggle(app::ParamWidget* pw) {
+	return isBogaudio(pw) && typeNamed(pw, "MuteButton");
+}
+
 // A latching button: one that stays pressed when clicked, until clicked
 // again, such as Fundamental Mutes' mutes. Rack's latching buttons (VCVLatch,
 // VCVLightLatch, the latching LED bezels) are SvgSwitches marked latch. Only
@@ -765,7 +844,39 @@ void toggleQuantizerNote(ModuleWidget* mw, int note) {
 bool isLatch(app::ParamWidget* pw) {
 	app::SvgSwitch* sw = dynamic_cast<app::SvgSwitch*>(pw);
 	engine::ParamQuantity* pq = pw ? pw->getParamQuantity() : NULL;
-	return sw && sw->latch && !sw->momentary && pq && pq->getMaxValue() - pq->getMinValue() == 1.f;
+	return sw && (sw->latch || isBogaudioToggle(pw)) && !sw->momentary && pq && pq->getMaxValue() - pq->getMinValue() == 1.f;
+}
+
+// The mute buttons on the channels of Bogaudio's mixers, which are the
+// plugin's own kind of control. A click mutes and unmutes, and a right-click
+// solos. Its positions are unmuted, muted, soloed, and soloed with the mute
+// still on underneath.
+bool isSoloMute(app::ParamWidget* pw) {
+	engine::ParamQuantity* pq = pw ? pw->getParamQuantity() : NULL;
+	return pq && isBogaudio(pw) && typeNamed(pw, "SoloMuteButton") && pq->getMinValue() == 0.f && pq->getMaxValue() == 3.f;
+}
+
+// Enter on one of these, as a click: stops soloing, or else mutes or unmutes
+float soloMuteClicked(float value) {
+	return value >= 2.f ? value - 2.f : value > 0.5f ? 0.f : 1.f;
+}
+
+// The solo part, as a right-click
+float soloMuteSoloed(float value) {
+	return value >= 2.f ? value - 2.f : value + 2.f;
+}
+
+// Surge XT's selectors that open a menu when clicked, such as the Twist
+// oscillator's Engine. Rack sees them as knobs, but a hundredth of their
+// range is less than one choice, so we use their menus instead. Unison
+// Helper has one with no menu, and Digital Ring Mods has some that open
+// Rack's own menu for a control: those stay sliders.
+bool isMenuSelector(app::ParamWidget* pw) {
+	return pw && pw->module && pw->module->model && pw->module->model->plugin
+		&& pw->module->model->plugin->slug == "SurgeXTRack"
+		&& pw->module->model->slug.find("UnisonHelper") == std::string::npos
+		&& pw->module->model->slug != "SurgeXTDigitalRingMod"
+		&& dynamic_cast<app::Knob*>(pw) && typeNamed(pw, "PlotAreaMenuItem");
 }
 
 // Whether a widget on a module is showing: neither it nor anything it is in
@@ -1368,6 +1479,16 @@ void describe() {
 				n.stateText = pressed ? "pressed" : "not pressed";
 				n.actions = {ACCESSKIT_ACTION_FOCUS, ACCESSKIT_ACTION_CLICK};
 			}
+			else if (isSoloMute(pw) || isMenuSelector(pw)) {
+				n.role = isMenuSelector(pw) && platformSelectorIsComboBox ? ACCESSKIT_ROLE_COMBO_BOX : ACCESSKIT_ROLE_BUTTON;
+				n.value = pq->getDisplayValueString();
+				n.valueInLabel = platformReadsValueFirst();
+				if (isMenuSelector(pw))
+					n.description = "Up and Down arrows choose the previous and next. Press Enter for the list.";
+				if (!platformReadsTextValue)
+					n.description = n.description.empty() ? n.value : n.value + ". " + n.description;
+				n.actions = {ACCESSKIT_ACTION_FOCUS, ACCESSKIT_ACTION_CLICK};
+			}
 			else {
 				n.role = ACCESSKIT_ROLE_SLIDER;
 				n.value = pq->getDisplayValueString() + pq->getUnit();
@@ -1548,6 +1669,30 @@ void describe() {
 				e.bottom = area.bottom;
 				e.cy = area.cy;
 				e.cx = area.cx + i * 0.01f;
+				entries.push_back(e);
+			}
+		}
+
+		// The effect selector of the Airwindows module
+		widget::Widget* selector = effectSelector(mw);
+		std::string effect;
+		bool effectLocked = false;
+		if (selector && currentEffect(mw->module, effect, effectLocked)) {
+			Entry e;
+			NodeDesc& n = e.node;
+			n.id = idFor(mid, KIND_EFFECT, 0);
+			if (seen.insert(n.id).second) {
+				n.role = platformSelectorIsComboBox ? ACCESSKIT_ROLE_COMBO_BOX : ACCESSKIT_ROLE_BUTTON;
+				n.label = "Effect";
+				n.value = effect + (effectLocked ? ", locked" : "");
+				n.valueInLabel = platformReadsValueFirst();
+				n.description = "Up and Down arrows choose the previous and next effect. Press Enter for the list, or F2 to search.";
+				if (!platformReadsTextValue)
+					n.description = n.value + ". " + n.description;
+				n.actions = {ACCESSKIT_ACTION_FOCUS, ACCESSKIT_ACTION_CLICK};
+				setBounds(n, selector);
+				e.item = {KIND_EFFECT, mid, 0};
+				placeEntry(e, selector, mw);
 				entries.push_back(e);
 			}
 		}
@@ -1759,7 +1904,14 @@ bool treeChanged() {
 	return false;
 }
 
+void keepSent(accesskit_node_id id);
+
 void pushTree() {
+	// When focus moves, send that before any new value of the control it
+	// leaves, or a screen reader could read the value first. The next poll
+	// sends the value.
+	if (S.sentFocus != S.focusId)
+		keepSent(S.sentFocus);
 	if (treeChanged())
 		platformUpdateTree();
 }
@@ -1788,6 +1940,20 @@ std::string focusedValue() {
 	return "";
 }
 
+// Whether MIDI-Map, CV-MAP or another module like them moves the focused control
+bool focusIsMapped() {
+	auto it = S.items.find(S.focusId);
+	return it != S.items.end() && it->second.kind == KIND_PARAM
+		&& APP->engine->getParamHandle(it->second.moduleId, it->second.index);
+}
+
+bool focusIsButton() {
+	for (const NodeDesc& d : S.nodes)
+		if (d.id == S.focusId)
+			return d.role == ACCESSKIT_ROLE_BUTTON;
+	return false;
+}
+
 // Re-read the patch and send an update if anything changed.
 void announce(const std::string& text);
 void clearCarry();
@@ -1808,16 +1974,16 @@ void noteFocusModule() {
 		S.moduleNameOn = S.focusId;
 }
 
-// Leave the focused control as the screen reader has it. Screen readers read a
+// Leave a control as the screen reader has it. Screen readers read a
 // focused control's value by themselves when it changes, so it is not enough
 // to say nothing.
-void keepSentFocus() {
+void keepSent(accesskit_node_id id) {
 	std::lock_guard<std::recursive_mutex> lock(treeMutex);
-	auto it = S.sent.find(S.focusId);
+	auto it = S.sent.find(id);
 	if (it == S.sent.end())
 		return;
 	for (NodeDesc& d : S.nodes) {
-		if (d.id != S.focusId)
+		if (d.id != id)
 			continue;
 		d.value = it->second.value;
 		d.valuePrefix = it->second.valuePrefix;
@@ -1845,9 +2011,11 @@ void refresh(bool polled = false) {
 		return;
 	}
 	std::string value = focusedValue();
-	if (polled && S.focusId == S.lastFocusId && !S.mouseDragging && !S.quietValueChange && system::getTime() >= S.quietUntil) {
-		if (S.settler.hold(value, S.lastFocusValue, system::getTime())) {
-			keepSentFocus();
+	if (polled && S.focusId == S.lastFocusId && !S.mouseDragging && !S.quietValueChange && system::getTime() >= S.quietUntil
+			&& system::getTime() >= S.expectUntil) {
+		if ((!speakMappedChanges && value != S.lastFocusValue && focusIsMapped())
+				|| S.settler.hold(value, S.lastFocusValue, system::getTime())) {
+			keepSent(S.focusId);
 			pushTree();
 			return;
 		}
@@ -1871,7 +2039,8 @@ void refresh(bool polled = false) {
 	bool holding = S.mouseDragging && S.focusId == S.lastFocusId;
 	// Where values go in the description (Linux), the screen reader speaks
 	// them itself when they change
-	if (platformReadsTextValue && !holding && S.focusId == S.lastFocusId && value != S.lastFocusValue && !S.quietValueChange && system::getTime() >= S.quietUntil)
+	if (platformReadsTextValue && !holding && S.focusId == S.lastFocusId && value != S.lastFocusValue && !S.quietValueChange && system::getTime() >= S.quietUntil
+			&& !(focusIsButton() && platformReadsButtonChanges()))
 		setAnnouncement(value);
 	S.lastFocusId = S.focusId;
 	if (!holding)
@@ -2297,19 +2466,50 @@ void setParam(const Item& item, engine::ParamQuantity* pq, float value) {
 	pushParamHistory(item, "change " + pq->getLabel(), old, value);
 }
 
+// After Up or Down on a selector that is a combo box: the screen reader reads
+// the new choice itself, and the module may take a moment to make it, so we
+// don't speak the value for a second
+void leaveChoiceToScreenReader() {
+	if (platformSelectorIsComboBox)
+		S.quietUntil = system::getTime() + 1.0;
+}
+
+void stepEffect(const Item& item, int dir);
+void effectMenu(bool withModule);
+void searchEffects();
+bool stepSelector(app::ParamWidget* pw, int dir);
+void selectorMenu(app::ParamWidget* pw);
+
 // dir: +1 or -1. size: 0 small step, 1 large step, 2 to the end,
 // 3 fine step, 4 finer step.
 bool adjust(int dir, int size) {
 	auto it = S.items.find(S.focusId);
 	if (it == S.items.end())
 		return false;
+	// As in any list, Up goes to the one before and Down to the one after
+	if (it->second.kind == KIND_EFFECT) {
+		if (size != 0)
+			return false;
+		leaveChoiceToScreenReader();
+		stepEffect(it->second, -dir);
+		return true;
+	}
 	app::ParamWidget* pw = NULL;
 	engine::ParamQuantity* pq = paramFor(it->second, &pw);
 	if (!pq)
 		return false;
 	app::Switch* sw = dynamic_cast<app::Switch*>(pw);
-	if ((sw && sw->momentary) || isLatch(pw))
+	if ((sw && sw->momentary) || isLatch(pw) || isSoloMute(pw))
 		return false;
+	// As with the effects, Up goes to the one before in the list
+	if (isMenuSelector(pw)) {
+		if (size != 0)
+			return false;
+		leaveChoiceToScreenReader();
+		if (!stepSelector(pw, -dir))
+			announce("Could not change " + pq->getLabel() + ". It may be turned off, or this version of the module may have changed.");
+		return true;
+	}
 	float min = pq->getMinValue(), max = pq->getMaxValue();
 	float value;
 	if (size == 2) {
@@ -2365,6 +2565,10 @@ void resetFocused() {
 	}
 	if (it->second.kind == KIND_NOTE) {
 		announce("Notes have no default. Press Space to turn this one on or off.");
+		return;
+	}
+	if (it->second.kind == KIND_EFFECT) {
+		announce("There is no default effect. Press Enter to choose one.");
 		return;
 	}
 	if (PortWidget* port = portFor(it->second)) {
@@ -2493,6 +2697,10 @@ void enterValue() {
 		announce("Notes have no value to type. Press Space to turn this one on or off.");
 		return;
 	}
+	if (it->second.kind == KIND_EFFECT) {
+		searchEffects();
+		return;
+	}
 	app::ParamWidget* pw = NULL;
 	engine::ParamQuantity* pq = paramFor(it->second, &pw);
 	if (!pq) {
@@ -2500,7 +2708,11 @@ void enterValue() {
 		return;
 	}
 	app::Switch* sw = dynamic_cast<app::Switch*>(pw);
-	if ((sw && sw->momentary) || isLatch(pw)) {
+	if (isMenuSelector(pw)) {
+		selectorMenu(pw);
+		return;
+	}
+	if ((sw && sw->momentary) || isLatch(pw) || isSoloMute(pw)) {
 		announce("Buttons have no value to type. Press Space to press it.");
 		return;
 	}
@@ -2750,6 +2962,10 @@ void activate(bool longPress = false) {
 		refresh();
 		return;
 	}
+	if (item.kind == KIND_EFFECT) {
+		effectMenu(false);
+		return;
+	}
 	if (item.kind == KIND_MODULE) {
 		moduleMenu();
 		return;
@@ -2768,6 +2984,11 @@ void activate(bool longPress = false) {
 	if (!pq)
 		return;
 	app::Switch* sw = dynamic_cast<app::Switch*>(pw);
+	if (isSoloMute(pw)) {
+		setParam(item, pq, soloMuteClicked(pq->getValue()));
+		refresh();
+		return;
+	}
 	if (!sw) {
 		enterValue();
 		return;
@@ -3443,18 +3664,25 @@ void selectionAction(ModuleOp op) {
 
 // --- Cable colours ---
 
-// Control+Shift+C, or "Speak cable colours" in the View menu
+// Control+Shift+C, or "Speak cable colours" in the View menu's Verbosity
 void toggleCableColours() {
 	speakCableColours = !speakCableColours;
 	refresh();
 	announce(speakCableColours ? "Cable colours on." : "Cable colours off.");
 }
 
-// Control+Shift+M, or "Speak control mappings" in the View menu
+// Control+Shift+M, or "Speak control mappings" in the View menu's Verbosity
 void toggleMappings() {
 	speakMappings = !speakMappings;
 	refresh();
 	announce(speakMappings ? "Control mappings on." : "Control mappings off.");
+}
+
+// "Speak mapped value changes" in the View menu's Verbosity
+void toggleMappedChanges() {
+	speakMappedChanges = !speakMappedChanges;
+	refresh();
+	announce(speakMappedChanges ? "Mapped value changes on." : "Mapped value changes off.");
 }
 
 // --- CPU meter ---
@@ -3889,6 +4117,18 @@ ModuleWidget* findMidiMap() {
 			cat = mw;
 	}
 	return cat;
+}
+
+// A left click in the middle of w
+void leftClick(widget::Widget* w) {
+	widget::EventContext context;
+	widget::Widget::ButtonEvent e;
+	e.context = &context;
+	e.pos = w->box.size.div(2);
+	e.button = GLFW_MOUSE_BUTTON_LEFT;
+	e.action = GLFW_PRESS;
+	e.mods = 0;
+	w->onButton(e);
 }
 
 void rightClick(widget::Widget* w) {
@@ -4816,6 +5056,209 @@ void appendModuleSubmenu(std::vector<MenuSpec>& m, RackMenus& rm) {
 	appendSelectionSubmenu(m, rm);
 }
 
+// The module changes effect a moment after it is asked to, so its new name is
+// spoken by a later poll
+void expectEffect() {
+	S.expectUntil = system::getTime() + 1.0;
+	refresh();
+}
+
+// Up and Down on the Airwindows selector: clicks the arrow at its side
+void stepEffect(const Item& item, int dir) {
+	ModuleWidget* mw = APP->scene->rack->getModule(item.moduleId);
+	widget::Widget* before = NULL;
+	widget::Widget* after = NULL;
+	std::string name;
+	bool locked = false;
+	if (!effectSelector(mw, &before, &after) || !before || !after || !currentEffect(mw->module, name, locked)) {
+		announce("Could not change the effect. This version of the module may have changed.");
+		return;
+	}
+	if (locked) {
+		announce("The effect is locked. To unlock it, press Enter and choose Lock Effect Choice.");
+		return;
+	}
+	leftClick(dir < 0 ? before : after);
+	expectEffect();
+}
+
+// An effect in the selector's menu
+struct EffectChoice {
+	std::string text;    // its name and category
+	std::string search;  // the same in lower case
+	bool disabled;
+	std::function<void()> action;
+};
+
+std::string lastEffectSearch;  // kept between searches
+
+// Searches the effects by name and category, in the window used for adding
+// modules. The search box in the module's own menu works only while that
+// menu is on the screen.
+void chooseEffect(const std::vector<EffectChoice>& effects) {
+	ModulePrompt p;
+	p.title = "Choose an effect";
+	p.one = "effect";
+	p.many = "effects";
+	p.article = "an";
+	p.okText = "Choose";
+	p.search = lastEffectSearch;
+	p.filter = [&](const std::string& search, std::vector<int>& indices, std::vector<std::string>& texts) {
+		indices.clear();
+		texts.clear();
+		std::vector<std::string> words = string::split(string::lowercase(trim(search)), " ");
+		for (size_t i = 0; i < effects.size(); i++) {
+			bool match = true;
+			for (const std::string& w : words)
+				if (!w.empty() && effects[i].search.find(w) == std::string::npos)
+					match = false;
+			if (match) {
+				indices.push_back((int) i);
+				texts.push_back(effects[i].text);
+			}
+		}
+	};
+	bool chosen = platformChooseModule(p);
+	lastEffectSearch = p.search;
+	if (!chosen || p.chosen < 0 || p.chosen >= (int) effects.size())
+		return;
+	if (effects[p.chosen].disabled) {
+		announce("The effect is locked. To unlock it, press Enter and choose Lock Effect Choice.");
+		return;
+	}
+	effects[p.chosen].action();
+}
+
+// The selector's menu, as entries of ours, and the effects in it
+bool effectEntries(ModuleWidget* mw, RackMenus& rm, std::vector<MenuSpec>& out, std::vector<EffectChoice>& effects) {
+	widget::Widget* selector = effectSelector(mw);
+	ui::Menu* menu = selector ? rm.capture([=]() { leftClick(selector); }) : NULL;
+	if (!menu)
+		return false;
+	for (widget::Widget* w : menu->children) {
+		// Its search box and the box's label: ours takes their place
+		ui::MenuLabel* label = dynamic_cast<ui::MenuLabel*>(w);
+		if (dynamic_cast<ui::TextField*>(w) || (label && label->text == "Search"))
+			continue;
+		size_t before = out.size();
+		convertEntry(out, w, rm, 0, FROM_RACK);
+		// The categories are the submenus, apart from the filter
+		if (out.size() == before || out.back().kind != MenuSpec::SUBMENU || out.back().text == "Filter by Collection")
+			continue;
+		for (const MenuSpec& e : out.back().children) {
+			if (e.kind != MenuSpec::ITEM)
+				continue;
+			EffectChoice c;
+			c.text = e.text + ", " + out.back().text;
+			c.search = string::lowercase(c.text);
+			c.disabled = e.disabled;
+			c.action = e.action;
+			effects.push_back(c);
+		}
+	}
+	std::sort(effects.begin(), effects.end(), [](const EffectChoice& a, const EffectChoice& b) { return a.search < b.search; });
+	return true;
+}
+
+// Enter on the selector: its menu, with our search. With the module's own
+// menu below it for the focused item's menu.
+void effectMenu(bool withModule) {
+	ModuleWidget* mw = focusedModule();
+	RackMenus rm;
+	std::vector<MenuSpec> m;
+	std::vector<EffectChoice> effects;
+	if (!effectEntries(mw, rm, m, effects)) {
+		announce("Could not open the list of effects. This version of the module may have changed.");
+		return;
+	}
+	m.insert(m.begin(), menuItem("Search effects...", "F2", [&effects]() { chooseEffect(effects); }));
+	if (withModule)
+		appendModuleSubmenu(m, rm);
+	showMenu(m);
+	expectEffect();
+}
+
+// F2 on the selector
+void searchEffects() {
+	RackMenus rm;
+	std::vector<MenuSpec> m;
+	std::vector<EffectChoice> effects;
+	if (!effectEntries(focusedModule(), rm, m, effects)) {
+		announce("Could not open the list of effects. This version of the module may have changed.");
+		return;
+	}
+	chooseEffect(effects);
+	expectEffect();
+}
+
+// The menu a Surge XT selector opens when clicked, as entries of ours
+bool selectorEntries(app::ParamWidget* pw, RackMenus& rm, std::vector<MenuSpec>& out) {
+	app::Knob* knob = dynamic_cast<app::Knob*>(pw);
+	ui::Menu* menu = knob ? rm.capture([=]() {
+		widget::EventContext context;
+		widget::Widget::ActionEvent e;
+		e.context = &context;
+		knob->onAction(e);
+	}) : NULL;
+	if (!menu)
+		return false;
+	convertMenu(out, menu, rm, 0, FROM_PARAM);
+	return true;
+}
+
+// The choices in a menu, with those in its submenus
+void collectChoices(std::vector<MenuSpec>& entries, std::vector<MenuSpec*>& out) {
+	for (MenuSpec& e : entries) {
+		if (e.kind == MenuSpec::ITEM)
+			out.push_back(&e);
+		else if (e.kind == MenuSpec::SUBMENU)
+			collectChoices(e.children, out);
+	}
+}
+
+// Up and Down on a selector: runs the menu item beside the current one, which
+// also makes the undo step. False if the current one can't be found.
+bool stepSelector(app::ParamWidget* pw, int dir) {
+	RackMenus rm;
+	std::vector<MenuSpec> m;
+	if (!selectorEntries(pw, rm, m))
+		return false;
+	std::vector<MenuSpec*> choices;
+	collectChoices(m, choices);
+	// The module moves its check mark a moment after a change, so go by the
+	// value's text first, or a second quick press would repeat the first
+	std::string value = trim(pw->getParamQuantity()->getDisplayValueString());
+	int current = -1;
+	for (size_t i = 0; i < choices.size() && current < 0; i++)
+		if (choices[i]->text == value)
+			current = (int) i;
+	for (size_t i = 0; i < choices.size() && current < 0; i++)
+		if (choices[i]->checked)
+			current = (int) i;
+	if (current < 0)
+		return false;
+	int next = current + dir;
+	// Nothing happens past either end, as in other lists
+	if (next >= 0 && next < (int) choices.size())
+		choices[next]->action();
+	return true;
+}
+
+// Enter on a selector
+void selectorMenu(app::ParamWidget* pw) {
+	RackMenus rm;
+	std::vector<MenuSpec> m;
+	if (!selectorEntries(pw, rm, m)) {
+		announce("Could not open the list. The control may be turned off, or this version of the module may have changed.");
+		return;
+	}
+	std::vector<MenuSpec*> choices;
+	collectChoices(m, choices);
+	for (MenuSpec* c : choices)
+		c->runBeforeClose = true;
+	showMenu(m);
+}
+
 // Ctrl+Enter: the focused module's menu on its own
 void moduleMenu() {
 	ModuleWidget* mw = focusedModule();
@@ -4861,15 +5304,22 @@ bool rackMenuBarSubmenu(int index, RackMenus& rm, MenuSpec& sub) {
 		sub.text = text;
 		sub.mnemonic = true;
 		convertMenu(sub.children, menu, rm, 0, false);
-		// Rack Access's own view option
+		// Rack Access's own view options
 		if (index == 2) {
-			sub.children.push_back(menuSeparator());
+			MenuSpec verbosity;
+			verbosity.kind = MenuSpec::SUBMENU;
+			verbosity.text = "Verbosity";
 			MenuSpec e = menuItem("Speak cable colours", ctrlKey("Shift+C"), []() { toggleCableColours(); });
 			e.checked = speakCableColours;
-			sub.children.push_back(e);
+			verbosity.children.push_back(e);
 			MenuSpec m = menuItem("Speak control mappings", ctrlKey("Shift+M"), []() { toggleMappings(); });
 			m.checked = speakMappings;
-			sub.children.push_back(m);
+			verbosity.children.push_back(m);
+			MenuSpec v = menuItem("Speak mapped value changes", "", []() { toggleMappedChanges(); });
+			v.checked = speakMappedChanges;
+			verbosity.children.push_back(v);
+			sub.children.push_back(menuSeparator());
+			sub.children.push_back(verbosity);
 		}
 		return true;
 	}
@@ -5095,6 +5545,9 @@ void appendRackParamMenu(std::vector<MenuSpec>& m, engine::ParamQuantity* pq, ap
 			continue;
 		if (e.kind == MenuSpec::ITEM && e.text == string::translate("ParamWidget.fine"))
 			e.shortcut = "F5 and F6";
+		// Our own Mute and Solo do this
+		if (e.kind == MenuSpec::ITEM && positions.count(e.text) && isSoloMute(pw))
+			continue;
 		// These change the control without opening a window, so they run
 		// before the menu closes and the screen reader reads the result
 		if (e.kind == MenuSpec::ITEM && positions.count(e.text))
@@ -5136,8 +5589,28 @@ void paramMenu(engine::ParamQuantity* pq, app::ParamWidget* pw) {
 		if (pq->resetEnabled && pq->getDefaultValue() != pq->getValue())
 			m.push_back(menuItem(std::string("Reset to default, ") + (pq->getDefaultValue() > pq->getMinValue() ? "pressed" : "not pressed"), "Delete", []() { resetFocused(); }));
 	}
+	else if (isSoloMute(pw)) {
+		float value = pq->getValue();
+		Item item = {KIND_PARAM, pw->module->id, pw->paramId};
+		if (value < 2.f) {
+			MenuSpec mute = menuItem(value > 0.5f ? "Unmute" : "Mute", "Space", []() { activate(); });
+			mute.runBeforeClose = true;
+			m.push_back(mute);
+		}
+		MenuSpec solo = menuItem(value >= 2.f ? "Stop soloing" : "Solo", value >= 2.f ? "Space" : "", [item]() {
+			if (engine::ParamQuantity* q = paramFor(item)) {
+				setParam(item, q, soloMuteSoloed(q->getValue()));
+				refresh();
+			}
+		});
+		solo.runBeforeClose = true;
+		m.push_back(solo);
+	}
 	else {
-		m.push_back(menuItem("Type a value...", "F2", []() { enterValue(); }));
+		if (isMenuSelector(pw))
+			m.push_back(menuItem("Choose from the list...", "Enter", []() { enterValue(); }));
+		else
+			m.push_back(menuItem("Type a value...", "F2", []() { enterValue(); }));
 		if (pq->resetEnabled && pq->isBounded())
 			m.push_back(menuItem("Reset to default, " + displayString(pq, pq->getDefaultValue()) + pq->getUnit(), "Delete", []() { resetFocused(); }));
 	}
@@ -5159,6 +5632,10 @@ void contextMenu() {
 	}
 	if (PortWidget* port = portFor(it->second)) {
 		portMenu(port);
+		return;
+	}
+	if (it->second.kind == KIND_EFFECT) {
+		effectMenu(true);
 		return;
 	}
 	if (it->second.kind == KIND_NOTE) {
@@ -5556,6 +6033,188 @@ void runActions() {
 
 // --- Polling, turning on and off ---
 
+// An audio device that a patch was saved with
+struct SavedAudio {
+	int64_t moduleId;
+	int driverId;
+	std::string name;
+};
+
+// The audio devices in the patch that Rack has just unpacked. Rack's own
+// modules can't tell, as they drop the name of a device they don't find.
+std::vector<SavedAudio> savedAudioDevices() {
+	std::vector<SavedAudio> out;
+	json_error_t error;
+	json_t* rootJ = json_load_file(system::join(APP->patch->autosavePath, "patch.json").c_str(), 0, &error);
+	if (!rootJ)
+		return out;
+	size_t i;
+	json_t* moduleJ;
+	json_array_foreach(json_object_get(rootJ, "modules"), i, moduleJ) {
+		json_t* audioJ = json_object_get(json_object_get(moduleJ, "data"), "audio");
+		json_t* nameJ = json_object_get(audioJ, "deviceName");
+		json_t* idJ = json_object_get(moduleJ, "id");
+		if (json_is_string(nameJ) && json_is_integer(idJ) && json_string_length(nameJ) > 0)
+			out.push_back({(int64_t) json_integer_value(idJ), (int) json_number_value(json_object_get(audioJ, "driver")), json_string_value(nameJ)});
+	}
+	json_decref(rootJ);
+	return out;
+}
+
+// Rack's audio drivers, by id, each with a check on its list of devices
+std::map<int, DeviceListGuard> audioGuards;
+int asioDriverId = -1;
+
+// The audio devices the last opened patch asked for, noted while it opened.
+// Afterwards is too late: Rack may save its automatic copy of the patch at
+// once, without the names of the devices it didn't find.
+std::vector<SavedAudio> patchAudio;
+
+// Called when Rack asks a driver for its devices. Returns true to answer
+// "none": when Rack is opening a patch whose ASIO devices are all missing, so
+// that it needn't load every ASIO driver to find that out. While it opens a
+// patch, Rack makes all the modules before its engine has any. A person
+// choosing a device does so from a module, so is never refused.
+bool audioDevicesAsked(int driverId) {
+	if (!APP || !APP->engine || !APP->patch || APP->engine->getNumModules() > 0)
+		return false;
+	patchAudio = savedAudioDevices();
+	if (driverId != asioDriverId)
+		return false;
+	std::vector<std::string> installed;
+	if (!platformAsioDrivers(installed))
+		return false;
+	std::string missing;
+	for (const SavedAudio& saved : patchAudio) {
+		if (saved.driverId != asioDriverId)
+			continue;
+		if (asioNameInstalled(saved.name, installed))
+			return false;
+		missing = saved.name;
+	}
+	if (missing.empty())
+		return false;
+	INFO("Rack Access: the ASIO device %s is not installed, so no ASIO driver was loaded to look for it", missing.c_str());
+	return true;
+}
+
+// At start-up, before Rack opens its first patch. Works whether or not a
+// screen reader has been noticed yet, as Rack's window isn't there so early.
+// Only where there is WASAPI to change to, so only on Windows.
+void guardAudio() {
+	bool wasapi = false;
+	for (int id : audio::getDriverIds()) {
+		std::string name = audio::getDriver(id)->getName();
+		if (name == "WASAPI")
+			wasapi = true;
+		if (name == "ASIO")
+			asioDriverId = id;
+	}
+	if (!wasapi)
+		return;
+	for (int id : audio::getDriverIds()) {
+		DeviceListGuard& guard = audioGuards[id];
+		guard.refuse = [id]() {
+			bool refuse = false;
+			runGuarded("the audio device check", [&]() { refuse = audioDevicesAsked(id); });
+			return refuse;
+		};
+		if (!guard.install(audio::getDriver(id)))
+			WARN("Rack Access: could not add the check for missing audio devices to driver %d", id);
+	}
+}
+
+// Rack normally deletes its audio drivers before it unloads plugins, so only
+// touch a driver if Rack still has it
+void unguardAudio() {
+	for (auto& pair : audioGuards) {
+		if (pair.second.driver && audio::getDriver(pair.first) == pair.second.driver)
+			pair.second.uninstall();
+		else
+			pair.second.forget();
+	}
+	audioGuards.clear();
+}
+// After a patch opens: gives each audio module whose saved device isn't on
+// this computer Windows' default output, through WASAPI, which shares the
+// sound with other programs. Returns what to say, or "". Only Windows has
+// WASAPI.
+std::string replaceMissingAudio() {
+	audio::Driver* wasapi = NULL;
+	int wasapiId = -1;
+	for (int id : audio::getDriverIds()) {
+		audio::Driver* d = audio::getDriver(id);
+		if (d && d->getName() == "WASAPI") {
+			wasapi = d;
+			wasapiId = id;
+		}
+	}
+	if (!wasapi)
+		return "";
+	std::vector<SavedAudio> asked;
+	asked.swap(patchAudio);
+	std::vector<audio::Port*> missing;
+	std::vector<std::string> names;
+	for (const SavedAudio& saved : asked) {
+		ModuleWidget* mw = APP->scene->rack->getModule(saved.moduleId);
+		if (!mw)
+			continue;
+		std::vector<audio::Port*> audioPorts;
+		std::vector<midi::Port*> midiPorts;
+		findDevicePorts(mw, audioPorts, midiPorts);
+		for (audio::Port* port : audioPorts) {
+			// Rack leaves a module without a device if it can't find the
+			// saved one or can't open it
+			if (port->getDevice())
+				continue;
+			missing.push_back(port);
+			if (std::find(names.begin(), names.end(), saved.name) == names.end())
+				names.push_back(saved.name);
+		}
+	}
+	if (missing.empty())
+		return "";
+	// Rack's driver doesn't know the default, so find it by name, or else
+	// take the first output
+	int deviceId = -1;
+	try {
+		std::string wanted = platformDefaultAudioOutput();
+		for (int id : wasapi->getDeviceIds()) {
+			if (wasapi->getDeviceNumOutputs(id) <= 0)
+				continue;
+			if (wasapi->getDeviceName(id) == wanted) {
+				deviceId = id;
+				break;
+			}
+			if (deviceId < 0)
+				deviceId = id;
+		}
+	}
+	catch (std::exception& e) {
+		WARN("Rack Access: could not list the audio devices: %s", e.what());
+	}
+	std::string now;
+	for (audio::Port* port : missing) {
+		port->setDriverId(wasapiId);
+		port->setDeviceId(deviceId);
+		if (port->getDevice())
+			now = port->getDevice()->getName();
+	}
+	std::string list;
+	for (const std::string& name : names)
+		list += (list.empty() ? "" : ", ") + name;
+	INFO("Rack Access: the patch's audio device %s could not be opened, now using %s", list.c_str(), now.empty() ? "none" : now.c_str());
+	return (names.size() == 1 ? "The audio device in this patch, " + list + ", is not available on this computer. "
+			: "Some audio devices in this patch are not available on this computer: " + list + ". ")
+		+ (now.empty() ? "No other device could be opened, so there is no sound. Choose one in the audio module's menu." : "Using " + now + " instead.");
+}
+// Speaks a message after those already waiting
+void announceLater(const std::string& text, double seconds) {
+	if (text.empty())
+		return;
+	S.delayedAnnouncement = S.delayedAnnouncement.empty() ? text : S.delayedAnnouncement + " " + text;
+	S.delayedAnnouncementTime = system::getTime() + seconds;
+}
 // Says when a different patch has been opened or a new one started, which
 // replaces every module, or when the patch was saved under a new name.
 void checkPatchChange() {
@@ -5580,6 +6239,7 @@ void checkPatchChange() {
 	bool pathChanged = path != S.patchPath;
 	S.patchPath = path;
 	if (replaced) {
+		std::string audio = replaceMissingAudio();
 		clearCarry();
 		loadNames();
 		describe();
@@ -5609,6 +6269,8 @@ void checkPatchChange() {
 			S.delayedAnnouncement = message;
 			S.delayedAnnouncementTime = system::getTime() + 0.5;
 		}
+		// Later, so that the screen reader has begun to read the patch's name
+		announceLater(audio, 1.5);
 	}
 	else if (pathChanged && !path.empty()) {
 		announce("Saved as " + system::getFilename(path) + ".");
@@ -5673,6 +6335,15 @@ accesskit_node_id itemForWidget(widget::Widget* w) {
 					item = {KIND_NOTE, mw->module->id, (int) i};
 					found = true;
 				}
+			}
+		}
+	}
+	if (!found) {
+		widget::Widget* selector = effectSelector(mw);
+		for (widget::Widget* a = w; selector && a && a != mw; a = a->parent) {
+			if (a == selector) {
+				item = {KIND_EFFECT, mw->module->id, 0};
+				found = true;
 			}
 		}
 	}
@@ -5853,6 +6524,7 @@ bool attach() {
 	// such as after Rack restarts itself
 	S.delayedAnnouncement = "Rack Access on. Tab moves between controls. Control+Tab moves between modules. F10 opens Rack's menus.";
 	S.delayedAnnouncementTime = system::getTime() + 0.5;
+	announceLater(replaceMissingAudio(), 0.5);
 	INFO("Rack Access: turned on");
 	return true;
 }
@@ -5936,12 +6608,14 @@ void runGuarded(const char* where, const std::function<void()>& f) {
 // window exists
 void accessInit() {
 	rackaccess::runGuarded("start-up", []() { rackaccess::platformInit(); });
+	rackaccess::runGuarded("the audio device check", []() { rackaccess::guardAudio(); });
 }
 
 // Called from the plugin's destroy(), just before Rack unloads the plugin.
 // Accessibility is normally off by now, as Rack's window has closed.
 void accessShutdown() {
 	rackaccess::runGuarded("shutdown", []() { rackaccess::detach(); });
+	rackaccess::runGuarded("shutdown", []() { rackaccess::unguardAudio(); });
 	rackaccess::runGuarded("shutdown", []() { rackaccess::platformShutdown(); });
 }
 
@@ -5962,6 +6636,7 @@ json_t* accessSettingsToJson() {
 	json_t* rootJ = json_object();
 	json_object_set_new(rootJ, "speakCableColours", json_boolean(rackaccess::speakCableColours));
 	json_object_set_new(rootJ, "speakMappings", json_boolean(rackaccess::speakMappings));
+	json_object_set_new(rootJ, "speakMappedChanges", json_boolean(rackaccess::speakMappedChanges));
 	return rootJ;
 }
 
@@ -5972,6 +6647,9 @@ void accessSettingsFromJson(json_t* rootJ) {
 	j = json_object_get(rootJ, "speakMappings");
 	if (j && json_is_boolean(j))
 		rackaccess::speakMappings = json_boolean_value(j);
+	j = json_object_get(rootJ, "speakMappedChanges");
+	if (j && json_is_boolean(j))
+		rackaccess::speakMappedChanges = json_boolean_value(j);
 }
 
 struct AccessModule : engine::Module {

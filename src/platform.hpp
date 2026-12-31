@@ -69,6 +69,12 @@ void runGuarded(const char* where, const std::function<void()>& f);
 // numbers as values, so on Linux the core puts such text in the description.
 extern const bool platformReadsTextValue;
 
+// Whether a control that opens a list, and that Up and Down also change, is a
+// combo box instead of a button. JAWS doesn't read descriptions on focus, so
+// with a button it says only to press Enter; with a combo box it says to use
+// the arrow keys. Not tried on macOS or Linux.
+extern const bool platformSelectorIsComboBox;
+
 // Called from the plugin's init(), before Rack's window exists: start
 // watching for Rack's window, to turn on by itself
 void platformInit();
@@ -111,6 +117,18 @@ bool platformNeedsTextRuns();
 // Whether screen readers here read a control's value before its name
 // (VoiceOver does). If so, a port's connections go after its name.
 bool platformReadsValueFirst();
+
+// Whether the screen reader in use speaks a focused button's new state or
+// value by itself. NVDA does; JAWS doesn't, so we say it.
+bool platformReadsButtonChanges();
+
+// The names of the installed ASIO drivers, from Windows' list, without
+// loading any of them. Returns false if the list couldn't be read.
+bool platformAsioDrivers(std::vector<std::string>& names);
+
+// The name of the system's default audio output, or "" if not known. Only
+// needed on Windows.
+std::string platformDefaultAudioOutput();
 
 // A menu, built by the core from its own items and Rack's menus
 struct MenuSpec {
@@ -172,6 +190,9 @@ struct ModulePrompt {
 	// Control+F1 on a match: opens its user manual, or returns a message
 	// saying why it can't
 	std::function<std::string(int index)> openManual;
+	// What is being chosen, and the button that takes it
+	std::string one = "module", many = "modules", article = "a";
+	std::string okText = "Add";
 	int chosen = -1;
 };
 
